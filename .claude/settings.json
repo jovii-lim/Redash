@@ -1,0 +1,45 @@
+{
+  "enableAllProjectMcpServers": true,
+  "enabledMcpjsonServers": [
+    "redash"
+  ],
+  "permissions": {
+    "deny": [
+      "mcp__redash__add_alert_subscription",
+      "mcp__redash__add_dashboard_favorite",
+      "mcp__redash__add_query_favorite",
+      "mcp__redash__archive_dashboard",
+      "mcp__redash__archive_query",
+      "mcp__redash__create_alert",
+      "mcp__redash__create_dashboard",
+      "mcp__redash__create_query",
+      "mcp__redash__create_query_snippet",
+      "mcp__redash__create_visualization",
+      "mcp__redash__create_widget",
+      "mcp__redash__delete_alert",
+      "mcp__redash__delete_query_snippet",
+      "mcp__redash__delete_visualization",
+      "mcp__redash__delete_widget",
+      "mcp__redash__fork_dashboard",
+      "mcp__redash__fork_query",
+      "mcp__redash__mute_alert",
+      "mcp__redash__remove_alert_subscription",
+      "mcp__redash__remove_dashboard_favorite",
+      "mcp__redash__remove_query_favorite",
+      "mcp__redash__share_dashboard",
+      "mcp__redash__unshare_dashboard",
+      "mcp__redash__update_alert",
+      "mcp__redash__update_chart_visualization",
+      "mcp__redash__update_dashboard",
+      "mcp__redash__update_dashboard_layout",
+      "mcp__redash__update_dashboard_parameters",
+      "mcp__redash__update_query",
+      "mcp__redash__update_query_parameters",
+      "mcp__redash__update_query_snippet",
+      "mcp__redash__update_visualization",
+      "mcp__redash__update_widget",
+      "mcp__redash__update_widget_layout",
+      "mcp__redash__update_widget_parameter_mappings"
+    ]
+  }
+}
