@@ -1,18 +1,25 @@
 /**
  * Crocs MBR – monthly automation (Google Apps Script)
  * ---------------------------------------------------
- * On the 1st of every month this script:
+ * At 9am on the 3rd working day of every month (Mon–Fri, excluding Singapore
+ * public holidays) this script:
  *   1. Pulls last month's Crocs parcel data from Metabase (SG, shipper 11523390).
  *   2. Creates  <Crocs folder>/<YYYY>/<YYYY_MM>/Crocs_MBR_Summary_<Mon>_<YYYY>
  *      with a "Data" tab and a summary tab named MM-YYYY (e.g. "11-2026").
- *      (The December 1st run builds November's report in folder 2026_11.)
- *   3. Saves an .xlsx copy next to it (optional).
+ *      (The December run builds November's report in folder 2026_11.)
+ *   3. Saves an .xlsx copy next to it.
  *   4. Adds / refreshes that month's row in the consolidated
  *      "Crocs Monthly Performance Tracker" spreadsheet.
+ *   5. Creates a Gmail draft to the customer with the .xlsx attached and your
+ *      Gmail signature.
+ *   6. Posts an alert to Google Chat with the file and an "Approve & send" button.
+ *      The email is only sent after you click Approve and confirm.
  *
  * One-time setup (see README.md):
- *   - Project Settings > Script properties: METABASE_API_KEY = <your Metabase API key>
+ *   - Script properties: METABASE_API_KEY, CHAT_WEBHOOK_URL
  *   - Fill in CONFIG.METABASE_URL below.
+ *   - Services (+) > add "Gmail API" (used to read your signature).
+ *   - Deploy > New deployment > Web app (Execute as: Me, Who has access: Only myself).
  *   - Run setupMonthlyTrigger() once and approve the permissions.
  */
 
@@ -27,9 +34,26 @@ const CONFIG = {
   TRACKER_TAB: 'Monthly Performance',
   FILE_PREFIX: 'Crocs_MBR_Summary_',            // + "Nov_2026"
   SUMMARY_TAB_FORMAT: 'MM-yyyy',                // "11-2026". Use 'MMM-yyyy' for "Nov-2026"
-  SAVE_XLSX_COPY: true,
-  RUN_HOUR: 8,                                  // trigger hour (script time zone = Asia/Singapore)
+  SAVE_XLSX_COPY: true,                         // must stay true: the .xlsx is the email attachment
   NOTIFY_EMAIL: '',                             // blank = email the script owner on failure
+
+  // ---- Schedule: Nth working day of the month (Mon–Fri, excluding SG public holidays) ----
+  RUN_ON_WORKING_DAY: 3,
+  RUN_HOUR: 9,                                  // 9:00am Asia/Singapore
+  HOLIDAY_CALENDAR_ID: 'en.singapore#holiday@group.v.calendar.google.com',
+  EXTRA_HOLIDAYS: [],                           // e.g. ['2027-01-02'] for company-only days off
+
+  // ---- Customer email ----
+  EMAIL_TO: 'muhammad.bin.mazlan@lns.maersk.com',
+  EMAIL_CC: ['sg-commercial-accmgmt@ninjavan.co', 'wencheinsam@lns.maersk.com', 'brandon.chew@lns.maersk.com'],
+  EMAIL_SUBJECT: 'Maersk Crocs - Raw Data ({{MONTH_LONG}})',   // e.g. "Maersk Crocs - Raw Data (November 2026)"
+  EMAIL_GREETING: "Hi A'rash,",
+  EMAIL_BODY: 'Please find {{MONTH_NAME}} data as attached.',  // e.g. "Please find November data as attached."
+  EMAIL_CLOSING: 'Thank you.',
+  SIGNATURE_FALLBACK_HTML: '',                  // used only if your Gmail signature can't be read
+
+  // ---- Approval web app ----
+  WEB_APP_URL: '',                              // blank = this project's deployed web app URL
 };
 // ==============================================================
 
@@ -62,23 +86,59 @@ const TRACKER_HEADERS = ['Month', 'Data Start', 'Data End', 'Total Parcels']
 // Entry points
 // ------------------------------------------------------------------
 
-/** Called by the monthly trigger: builds the report for the previous month. */
+/**
+ * Runs at exactly 9:00 on the 3rd working day (scheduled by dailyScheduleCheck).
+ * Builds last month's report, drafts the customer email and sends the Chat alert.
+ */
 function runMonthly() {
+  deleteTriggers_('runMonthly'); // the 9am trigger is one-off; tomorrow's check makes next month's
   const now = new Date();
   const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const ym = Utilities.formatDate(prev, tz_(), 'yyyy-MM');
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('LAST_RUN_MONTH') === ym) { Logger.log('Already ran for %s', ym); return; }
   try {
-    buildMonth_(prev.getFullYear(), prev.getMonth() + 1, { makeFile: true });
+    const out = buildMonth_(prev.getFullYear(), prev.getMonth() + 1, { makeFile: true });
+    const draft = createCustomerDraft_(out);
+    sendChatApproval_(out, draft);
+    props.setProperty('LAST_RUN_MONTH', ym);
   } catch (e) {
     notifyFailure_(e, prev);
     throw e;
   }
 }
 
-/** Manual run for any month, e.g. runForMonth('2026-11'). Edit the default and press Run. */
+/** Manual run for any month, e.g. runForMonth('2026-11'). Builds the file, drafts the email, sends the Chat alert. */
 function runForMonth(ym) {
   ym = ym || '2026-11';
   const [y, m] = ym.split('-').map(Number);
-  buildMonth_(y, m, { makeFile: true });
+  const out = buildMonth_(y, m, { makeFile: true });
+  const draft = createCustomerDraft_(out);
+  sendChatApproval_(out, draft);
+}
+
+/**
+ * Runs every day around 7am. If today is the Nth working day of the month,
+ * it books a one-off trigger for exactly RUN_HOUR:00 today.
+ */
+function dailyScheduleCheck() {
+  const today = new Date();
+  const target = nthWorkingDay_(today.getFullYear(), today.getMonth(), CONFIG.RUN_ON_WORKING_DAY);
+  if (!sameDay_(today, target)) return;
+  const runAt = new Date(today.getFullYear(), today.getMonth(), today.getDate(), CONFIG.RUN_HOUR, 0, 0);
+  if (runAt <= new Date()) { runMonthly(); return; } // check ran late: run now
+  deleteTriggers_('runMonthly');
+  ScriptApp.newTrigger('runMonthly').timeBased().at(runAt).create();
+  Logger.log('Today is working day %s: report scheduled for %s', CONFIG.RUN_ON_WORKING_DAY, runAt);
+}
+
+/** Shows the run date for the next 12 months (check in the Execution log). */
+function previewSchedule() {
+  const now = new Date();
+  for (let i = 0; i < 12; i++) {
+    const d = nthWorkingDay_(now.getFullYear(), now.getMonth() + i, CONFIG.RUN_ON_WORKING_DAY);
+    Logger.log(Utilities.formatDate(d, tz_(), 'EEE dd MMM yyyy') + ' ' + CONFIG.RUN_HOUR + ':00');
+  }
 }
 
 /** Fill the tracker for a range of months without creating monthly files. */
@@ -95,13 +155,12 @@ function backfillTracker(fromYm, toYm) {
   }
 }
 
-/** Run once: (re)creates the trigger for 1st of every month at RUN_HOUR. */
+/** Run once: sets up the daily check that books the 9am run on the 3rd working day. */
 function setupMonthlyTrigger() {
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'runMonthly')
-    .forEach(t => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('runMonthly').timeBased().onMonthDay(1).atHour(CONFIG.RUN_HOUR).create();
-  Logger.log('Trigger set: runMonthly on day 1 of each month at ~%s:00 (%s)', CONFIG.RUN_HOUR, tz_());
+  deleteTriggers_('runMonthly');
+  deleteTriggers_('dailyScheduleCheck');
+  ScriptApp.newTrigger('dailyScheduleCheck').timeBased().everyDays(1).atHour(7).create();
+  previewSchedule();
 }
 
 // ------------------------------------------------------------------
@@ -124,22 +183,208 @@ function buildMonth_(year, month, opts) {
   Logger.log('%s: %s parcels from Metabase', fmt(start, 'yyyy-MM'), rows.length);
 
   const metrics = computeMetrics_(rows);
-  let fileUrl = '';
+  let fileUrl = '', ss = null, xlsx = null;
 
   if (opts.makeFile) {
     const yearFolder = getOrCreateFolder_(DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID), fmt(start, 'yyyy'));
     const monthFolder = getOrCreateFolder_(yearFolder, fmt(start, 'yyyy_MM'));
     const fileName = CONFIG.FILE_PREFIX + fmt(start, 'MMM_yyyy');
-    const ss = getOrCreateSpreadsheet_(monthFolder, fileName);
+    ss = getOrCreateSpreadsheet_(monthFolder, fileName);
     writeDataTab_(ss, rows);
     writeSummaryTab_(ss, start, end, rows.length);
     SpreadsheetApp.flush();
     fileUrl = ss.getUrl();
-    if (CONFIG.SAVE_XLSX_COPY) saveXlsxCopy_(ss, monthFolder, fileName);
+    if (CONFIG.SAVE_XLSX_COPY) xlsx = saveXlsxCopy_(ss, monthFolder, fileName);
     Logger.log('Monthly report: %s', fileUrl);
   }
 
   upsertTrackerRow_(start, end, metrics, fileUrl);
+  return { start: start, end: end, metrics: metrics, ss: ss, xlsx: xlsx };
+}
+
+// ------------------------------------------------------------------
+// Working days (Mon–Fri, excluding Singapore public holidays)
+// ------------------------------------------------------------------
+
+function nthWorkingDay_(year, monthIndex, n) {
+  const first = new Date(year, monthIndex, 1);
+  const last = new Date(year, monthIndex + 1, 0);
+  const hol = holidaySet_(first, last);
+  let count = 0;
+  for (let d = new Date(first); d <= last; d.setDate(d.getDate() + 1)) {
+    const dow = d.getDay();
+    if (dow === 0 || dow === 6) continue;
+    if (hol[Utilities.formatDate(d, tz_(), 'yyyy-MM-dd')]) continue;
+    if (++count === n) return new Date(d);
+  }
+  throw new Error('Month has fewer than ' + n + ' working days');
+}
+
+function holidaySet_(from, to) {
+  const set = {};
+  CONFIG.EXTRA_HOLIDAYS.forEach(s => { set[s] = true; });
+  let cal = CalendarApp.getCalendarById(CONFIG.HOLIDAY_CALENDAR_ID);
+  if (!cal) cal = CalendarApp.subscribeToCalendar(CONFIG.HOLIDAY_CALENDAR_ID, { hidden: true, selected: false });
+  const toEnd = new Date(to.getFullYear(), to.getMonth(), to.getDate() + 1);
+  cal.getEvents(from, toEnd).forEach(ev => {
+    // the calendar also lists observances (e.g. "Children's Day"); keep public holidays only
+    const desc = (ev.getDescription() || '').toLowerCase();
+    if (desc && desc.indexOf('public holiday') < 0) return;
+    for (let d = new Date(ev.getAllDayStartDate()); d < ev.getAllDayEndDate(); d.setDate(d.getDate() + 1)) {
+      set[Utilities.formatDate(d, tz_(), 'yyyy-MM-dd')] = true;
+    }
+  });
+  return set;
+}
+
+function sameDay_(a, b) {
+  return Utilities.formatDate(a, tz_(), 'yyyy-MM-dd') === Utilities.formatDate(b, tz_(), 'yyyy-MM-dd');
+}
+
+function deleteTriggers_(fn) {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === fn).forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+// ------------------------------------------------------------------
+// Customer email (draft) + Google Chat approval
+// ------------------------------------------------------------------
+
+function createCustomerDraft_(out) {
+  if (!out.xlsx) throw new Error('No .xlsx file to attach.');
+  const monthName = Utilities.formatDate(out.start, tz_(), 'MMMM');
+  const monthLong = Utilities.formatDate(out.start, tz_(), 'MMMM yyyy');
+  const fill = s => s.split('{{MONTH_NAME}}').join(monthName).split('{{MONTH_LONG}}').join(monthLong);
+  const subject = fill(CONFIG.EMAIL_SUBJECT);
+  const lines = [CONFIG.EMAIL_GREETING, fill(CONFIG.EMAIL_BODY), CONFIG.EMAIL_CLOSING];
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const sig = getGmailSignature_();
+  const html = '<div style="font-family:Arial,sans-serif;font-size:13px">' +
+    lines.map(l => '<p>' + esc(l) + '</p>').join('') + '<br>' + sig + '</div>';
+  const plain = lines.join('\n\n');
+
+  const draft = GmailApp.createDraft(CONFIG.EMAIL_TO, subject, plain, {
+    cc: CONFIG.EMAIL_CC.join(','),
+    htmlBody: html,
+    attachments: [out.xlsx.getBlob()],
+  });
+  const token = Utilities.getUuid();
+  PropertiesService.getScriptProperties().setProperty('APPROVAL_' + token, JSON.stringify({
+    draftId: draft.getId(), subject: subject, file: out.xlsx.getName(),
+    fileUrl: out.xlsx.getUrl(), month: monthLong, status: 'pending',
+  }));
+  Logger.log('Draft created: %s', subject);
+  return { id: draft.getId(), token: token, subject: subject };
+}
+
+/** Your default Gmail signature (needs the Gmail API advanced service). */
+function getGmailSignature_() {
+  try {
+    const me = Session.getEffectiveUser().getEmail().toLowerCase();
+    const list = Gmail.Users.Settings.SendAs.list('me').sendAs || [];
+    const sa = list.find(s => s.sendAsEmail.toLowerCase() === me) || list.find(s => s.isDefault);
+    if (sa && sa.signature) return sa.signature;
+  } catch (e) {
+    Logger.log('Could not read Gmail signature: %s', e);
+  }
+  return CONFIG.SIGNATURE_FALLBACK_HTML;
+}
+
+function sendChatApproval_(out, draft) {
+  const webhook = PropertiesService.getScriptProperties().getProperty('CHAT_WEBHOOK_URL');
+  if (!webhook) throw new Error('Script property CHAT_WEBHOOK_URL is not set.');
+  const appUrl = CONFIG.WEB_APP_URL || ScriptApp.getService().getUrl();
+  if (!appUrl) throw new Error('Deploy the script as a web app (Deploy > New deployment > Web app) first.');
+  const m = out.metrics;
+  const pct = x => (x * 100).toFixed(2) + '%';
+  const card = {
+    cardsV2: [{
+      cardId: 'crocs-' + draft.token,
+      card: {
+        header: { title: 'Crocs MBR ready: ' + Utilities.formatDate(out.start, tz_(), 'MMM yyyy'),
+                  subtitle: 'Email drafted, waiting for your approval' },
+        sections: [{
+          widgets: [
+            { decoratedText: { topLabel: 'Attachment', text: out.xlsx.getName(),
+                               button: { text: 'Open', onClick: { openLink: { url: out.xlsx.getUrl() } } } } },
+            { decoratedText: { topLabel: 'Summary', wrapText: true,
+                               text: m.parcels + ' parcels · SLA ' + pct(m.slaPct) + ' · RTS ' + m.rts +
+                                     ' · Damaged ' + m.totalDmg + ' · Declared lost ' + (m.cat['Declared Lost'] || 0) } },
+            { decoratedText: { topLabel: 'To', wrapText: true, text: CONFIG.EMAIL_TO } },
+            { decoratedText: { topLabel: 'Cc', wrapText: true, text: CONFIG.EMAIL_CC.join(', ') } },
+            { decoratedText: { topLabel: 'Subject', wrapText: true, text: draft.subject } },
+            { buttonList: { buttons: [
+              { text: 'Approve & send', onClick: { openLink: { url: appUrl + '?token=' + encodeURIComponent(draft.token) } } },
+              { text: 'Open Google Sheet', onClick: { openLink: { url: out.ss.getUrl() } } },
+            ] } },
+          ],
+        }],
+      },
+    }],
+  };
+  const resp = UrlFetchApp.fetch(webhook, {
+    method: 'post', contentType: 'application/json; charset=UTF-8',
+    payload: JSON.stringify(card), muteHttpExceptions: true,
+  });
+  if (resp.getResponseCode() >= 300) throw new Error('Chat webhook ' + resp.getResponseCode() + ': ' + resp.getContentText());
+}
+
+function postChatText_(text) {
+  const webhook = PropertiesService.getScriptProperties().getProperty('CHAT_WEBHOOK_URL');
+  if (!webhook) return;
+  UrlFetchApp.fetch(webhook, { method: 'post', contentType: 'application/json; charset=UTF-8',
+    payload: JSON.stringify({ text: text }), muteHttpExceptions: true });
+}
+
+/** Web app: the Chat "Approve & send" button opens this page. Nothing is sent until you click Send. */
+function doGet(e) {
+  const token = (e && e.parameter && e.parameter.token) || '';
+  const rec = readApproval_(token);
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  let body;
+  if (!rec) {
+    body = '<p>This approval link is not valid.</p>';
+  } else if (rec.status === 'sent') {
+    body = '<p>Already sent on ' + esc(rec.sentAt) + '.</p>';
+  } else {
+    body =
+      '<h3>Send Crocs data for ' + esc(rec.month) + '?</h3>' +
+      '<p><b>To:</b> ' + esc(CONFIG.EMAIL_TO) + '<br><b>Cc:</b> ' + esc(CONFIG.EMAIL_CC.join(', ')) +
+      '<br><b>Subject:</b> ' + esc(rec.subject) +
+      '<br><b>Attachment:</b> <a target="_blank" href="' + esc(rec.fileUrl) + '">' + esc(rec.file) + '</a></p>' +
+      '<button id="b" onclick="this.disabled=true;this.innerText=\'Sending...\';' +
+      'google.script.run.withSuccessHandler(function(m){document.getElementById(\'r\').innerText=m;})' +
+      '.withFailureHandler(function(err){document.getElementById(\'r\').innerText=\'Failed: \'+err.message;})' +
+      '.approveSend(\'' + esc(token) + '\')">Approve &amp; send</button><p id="r"></p>';
+  }
+  return HtmlService.createHtmlOutput('<div style="font-family:Arial,sans-serif;max-width:640px">' + body + '</div>')
+    .setTitle('Crocs MBR approval');
+}
+
+/** Called from the approval page. Sends the existing draft exactly as drafted. */
+function approveSend(token) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const rec = readApproval_(token);
+    if (!rec) throw new Error('Invalid approval link.');
+    if (rec.status === 'sent') return 'Already sent on ' + rec.sentAt + '.';
+    const draft = GmailApp.getDraft(rec.draftId);
+    if (!draft) throw new Error('The draft no longer exists in Gmail.');
+    draft.send();
+    rec.status = 'sent';
+    rec.sentAt = Utilities.formatDate(new Date(), tz_(), 'dd MMM yyyy HH:mm');
+    PropertiesService.getScriptProperties().setProperty('APPROVAL_' + token, JSON.stringify(rec));
+    postChatText_('✅ Sent: ' + rec.subject + ' (' + rec.file + ') to ' + CONFIG.EMAIL_TO);
+    return 'Sent to ' + CONFIG.EMAIL_TO + '.';
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readApproval_(token) {
+  if (!token || !/^[0-9a-f-]{36}$/i.test(token)) return null;
+  const raw = PropertiesService.getScriptProperties().getProperty('APPROVAL_' + token);
+  return raw ? JSON.parse(raw) : null;
 }
 
 // ------------------------------------------------------------------
@@ -419,7 +664,7 @@ function saveXlsxCopy_(ss, folder, name) {
     .getBlob().setName(name + '.xlsx');
   const old = folder.getFilesByName(name + '.xlsx');
   while (old.hasNext()) old.next().setTrashed(true);
-  folder.createFile(blob);
+  return folder.createFile(blob);
 }
 
 function notifyFailure_(e, month) {
