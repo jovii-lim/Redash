@@ -35,7 +35,6 @@ const CONFIG = {
   FILE_PREFIX: 'Crocs_MBR_Summary_',            // + "Nov_2026"
   SUMMARY_TAB_FORMAT: 'MM-yyyy',                // "11-2026". Use 'MMM-yyyy' for "Nov-2026"
   SAVE_XLSX_COPY: true,                         // must stay true: the .xlsx is the email attachment
-  NOTIFY_EMAIL: '',                             // blank = email the script owner on failure
 
   // ---- Schedule: Nth working day of the month (Mon–Fri, excluding SG public holidays) ----
   RUN_ON_WORKING_DAY: 3,
@@ -103,8 +102,10 @@ function runMonthly() {
     sendChatApproval_(out, draft);
     props.setProperty('LAST_RUN_MONTH', ym);
   } catch (e) {
-    notifyFailure_(e, prev);
-    throw e;
+    // Failures go to Google Chat, not email. Only if Chat can't be reached is the error re-thrown
+    // (Apps Script then records it as a failed run).
+    if (!notifyFailure_(e, prev)) throw e;
+    Logger.log('Failed, alert sent to Google Chat: %s', e);
   }
 }
 
@@ -122,6 +123,15 @@ function runForMonth(ym) {
  * it books a one-off trigger for exactly RUN_HOUR:00 today.
  */
 function dailyScheduleCheck() {
+  try {
+    dailyScheduleCheck_();
+  } catch (e) {
+    const now = new Date();
+    if (!notifyFailure_(e, new Date(now.getFullYear(), now.getMonth() - 1, 1))) throw e;
+  }
+}
+
+function dailyScheduleCheck_() {
   const today = new Date();
   const target = nthWorkingDay_(today.getFullYear(), today.getMonth(), CONFIG.RUN_ON_WORKING_DAY);
   if (!sameDay_(today, target)) return;
@@ -684,11 +694,22 @@ function saveXlsxCopy_(ss, folder, name) {
   return folder.createFile(blob);
 }
 
+/** Posts a failure alert to Google Chat. Returns true if the message was delivered. */
 function notifyFailure_(e, month) {
-  const to = CONFIG.NOTIFY_EMAIL || Session.getEffectiveUser().getEmail();
-  if (!to) return;
-  MailApp.sendEmail(to, 'Crocs MBR automation failed (' + Utilities.formatDate(month, tz_(), 'MMM yyyy') + ')',
-    String(e && e.stack || e));
+  const webhook = PropertiesService.getScriptProperties().getProperty('CHAT_WEBHOOK_URL');
+  if (!webhook) return false;
+  const msg = (e && e.message) || String(e);
+  const text = '⚠️ *Crocs MBR automation failed* (' + Utilities.formatDate(month, tz_(), 'MMM yyyy') + ')\n' +
+    msg.slice(0, 1500) + '\n\nNo email was drafted or sent. Fix the issue, then run runForMonth(\'' +
+    Utilities.formatDate(month, tz_(), 'yyyy-MM') + '\') from the Apps Script editor.';
+  try {
+    const resp = UrlFetchApp.fetch(webhook, { method: 'post', contentType: 'application/json; charset=UTF-8',
+      payload: JSON.stringify({ text: text }), muteHttpExceptions: true });
+    return resp.getResponseCode() < 300;
+  } catch (err) {
+    Logger.log('Could not post failure to Chat: %s', err);
+    return false;
+  }
 }
 
 // ------------------------------------------------------------------
