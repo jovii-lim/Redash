@@ -25,7 +25,7 @@
 
 // =========================== CONFIG ===========================
 const CONFIG = {
-  METABASE_URL: 'https://YOUR-METABASE-HOST',   // e.g. https://metabase.example.com (no trailing slash)
+  METABASE_URL: 'https://metabase.ninjavan.co',  // no trailing slash
   METABASE_DATABASE_ID: 6,                      // "Presto Pro" (has the failure-reason lookup)
   SHIPPER_ID: 11523390,                         // Crocs (SG)
   ROOT_FOLDER_ID: '1xtSWa9aT2-0SotzNEsV603y1mmZ5NnjS', // "1. Crocs"
@@ -153,6 +153,21 @@ function backfillTracker(fromYm, toYm) {
     buildMonth_(y, m, { makeFile: false });
     m++; if (m > 12) { m = 1; y++; }
   }
+}
+
+/**
+ * Troubleshooting: lists the Metabase databases your API key can see and whether it may run SQL on them.
+ * The script needs "SQL: yes" on database 6 (Presto Pro). Check the Execution log after running.
+ */
+function checkMetabaseAccess() {
+  const key = PropertiesService.getScriptProperties().getProperty('METABASE_API_KEY');
+  if (!key) throw new Error('Script property METABASE_API_KEY is not set.');
+  const resp = UrlFetchApp.fetch(CONFIG.METABASE_URL + '/api/database', { headers: { 'x-api-key': key }, muteHttpExceptions: true });
+  if (resp.getResponseCode() >= 300) throw new Error('Metabase HTTP ' + resp.getResponseCode() + ': ' + resp.getContentText().slice(0, 300));
+  const body = JSON.parse(resp.getContentText());
+  const dbs = Array.isArray(body) ? body : (body.data || []);
+  if (!dbs.length) Logger.log('This API key cannot see any databases.');
+  dbs.forEach(d => Logger.log('Database %s "%s" - SQL: %s', d.id, d.name, d.native_permissions === 'write' ? 'yes' : 'NO'));
 }
 
 /** Run once: sets up the daily check that books the 9am run on the 3rd working day. */
@@ -405,7 +420,9 @@ function queryMetabase_(sql) {
     muteHttpExceptions: true,
   });
   const code = resp.getResponseCode();
-  const text = resp.getContentText('UTF-8').replace(/^﻿/, '');
+  const text = resp.getContentText('UTF-8').replace(/^\uFEFF/, '');
+  if (code === 403) throw new Error('Metabase says this API key may not run SQL on database ' + CONFIG.METABASE_DATABASE_ID +
+    '. Ask a Metabase admin to give the API key\'s group native (SQL) query access to it. Run checkMetabaseAccess() to see what the key can use.');
   if (code >= 300) throw new Error('Metabase HTTP ' + code + ': ' + text.slice(0, 500));
   if (/^\s*\{/.test(text) && text.indexOf('"error"') >= 0) throw new Error('Metabase query error: ' + text.slice(0, 500));
 

@@ -20,7 +20,7 @@
 1. https://script.google.com → **New project** → name it "Crocs MBR".
 2. Paste `Code.gs` into the editor (replace everything).
 3. ⚙️ Project Settings → tick **Show "appsscript.json"** → paste `appsscript.json`.
-4. In `Code.gs`, set `CONFIG.METABASE_URL` to your Metabase address.
+4. `CONFIG.METABASE_URL` is already set to https://metabase.ninjavan.co.
 5. Google Chat: make a space for the alerts (it can be just you) → space name ▸ **Apps & integrations** → **Webhooks** → add one, copy its URL.
    (Webhooks can't post into a 1:1 DM, so a space is needed.)
 6. ⚙️ Project Settings → **Script properties** → add
