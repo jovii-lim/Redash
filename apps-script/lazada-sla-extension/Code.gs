@@ -34,7 +34,7 @@ const CONFIG = {
   FILE_SUFFIX: '_Laz SLA Extension',     // file name = yyyy_MM + suffix
   DATA_TAB: 'Raw Data',
   TRACKER_TAB: 'Tracker',
-  CSV_PREFIX: 'Laz SLA Extension_',      // file name = prefix + yyyy-MM-dd + .csv
+  CSV_SUFFIX: '_Laz SLA Ext',            // file name = yyyy_MM_dd + suffix + .csv
   TZ: 'Asia/Singapore',
   // Google's public Singapore holiday calendar.
   HOLIDAY_CALENDAR_ID: 'en.singapore#holiday@group.v.calendar.google.com',
@@ -102,7 +102,7 @@ function processHandoverDate_(handoverDate) {
   SpreadsheetApp.flush();
 
   // CSV: one column, header "Tracking Number". Replace an old CSV for the same date.
-  const csvName = CONFIG.CSV_PREFIX + dateStr + '.csv';
+  const csvName = Utilities.formatDate(handoverDate, CONFIG.TZ, 'yyyy_MM_dd') + CONFIG.CSV_SUFFIX + '.csv';
   const old = folder.getFilesByName(csvName);
   while (old.hasNext()) old.next().setTrashed(true);
   const csv = ['Tracking Number'].concat(tids).join('\r\n') + '\r\n';
