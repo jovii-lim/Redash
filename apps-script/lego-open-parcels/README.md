@@ -5,7 +5,7 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
 1. Pulls LEGO's open parcels from Redash (SG parcels from query 3182, Malaysia parcels with a read-only SQL).
 2. Builds "LEGO Open Parcels <d Mon yyyy> <HHMM>hrs" (Summary + Open Parcels tabs, same layout as the manual file) and saves it as a Google Sheet and an .xlsx in a dated sub-folder of the Daily Open Parcel Report folder.
 3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>, <time>" to Jenny with the usual CCs and the .xlsx attached. It never sends.
-4. Posts a Google Chat message with the headline numbers and links. If anything fails, it posts the error instead.
+4. Tells you it's done: a Google Chat message, or an email to you if no Chat link is set. If anything fails, it tells you the error instead.
 
 ## One-time setup (about 10 minutes)
 
@@ -14,9 +14,8 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
 3. Project Settings (gear icon): tick **Show "appsscript.json" manifest file**, then paste this folder's `appsscript.json` into it. Check the time zone shows Asia/Singapore.
 4. Project Settings > **Script Properties** > add:
    - `REDASH_API_KEY`: your personal key from Redash (click your name, top right > Edit Profile > API Key).
-   - `EMAIL_TO` and `EMAIL_CC`: the To and Cc lists from the "Reports at a glance" table in the work instructions (LEGO row), comma-separated.
-   - `GCHAT_WEBHOOK_URL`: in Google Chat, open the space you want the alert in (a space with only you is fine) > space name > Apps & integrations > Webhooks > Add webhook > copy the URL.
-5. In the editor, choose `testChatAlert` and click **Run**. Approve the permissions. You should get a Chat message.
+   - `GCHAT_WEBHOOK_URL` (optional – without it, the "done" alert comes to your own email instead): in Google Chat, open the space you want the alert in (a space with only you is fine) > space name > Apps & integrations > Webhooks > Add webhook > copy the URL.
+5. In the editor, choose `testChatAlert` and click **Run**. Approve the permissions. You should get a Chat message (or an email, if you skipped the Chat link).
 6. Choose `runReport` and click **Run**. Check the folder, the sheet and the Gmail draft.
 7. Choose `setupDailyTrigger` and click **Run**. Done: it now runs by itself every working day.
 
@@ -24,11 +23,11 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
 
 - The draft covers the numbers. Add any personal notes (e.g. "X was delivered yesterday", revised addresses) before sending.
 - **Malaysia parcels:** Redash only has the Singapore system. Malaysia parcels show as "In transit to Malaysia" until Malaysia marks them delivered and the status syncs back. Before sending, check past-SLA Malaysia parcels in the Operator MY order search, as the work instructions say.
-- Recipients: Maersk changes them from time to time. Update the `EMAIL_TO` / `EMAIL_CC` script properties.
+- Recipients: Maersk changes them from time to time. Update `EMAIL_TO` / `EMAIL_CC` at the top of `Code.gs`.
 
 ## Changing settings
 
-Everything is at the top of `Code.gs` in `CONFIG`: run hour, folder, SLA days, hub names, and `EXTRA_NON_WORKING_DAYS` for any extra day off. To run outside the schedule (e.g. an afternoon update), run `runReport`.
+Everything is at the top of `Code.gs` in `CONFIG`: run hour, folder, recipients, SLA days, hub names, and `EXTRA_NON_WORKING_DAYS` for any extra day off. To run outside the schedule (e.g. an afternoon update), run `runReport`.
 
 ## If something goes wrong
 

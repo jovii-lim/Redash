@@ -13,7 +13,7 @@
  * Nothing is ever sent to the client: you check the draft and press Send yourself.
  * Nothing is saved or changed in Redash: the script only runs queries.
  *
- * One-time setup: see README.md (set REDASH_API_KEY, GCHAT_WEBHOOK_URL, EMAIL_TO, EMAIL_CC, then run setupDailyTrigger).
+ * One-time setup: see README.md (set REDASH_API_KEY, optionally GCHAT_WEBHOOK_URL, then run setupDailyTrigger).
  */
 
 // ─────────────────────────────── Settings ───────────────────────────────
@@ -31,7 +31,15 @@ var CONFIG = {
   TIME_ZONE: 'Asia/Singapore',
   RUN_HOUR: 9,                        // the daily trigger fires between 9:00 and 10:00 SGT
 
-  // Recipients live in Script Properties (EMAIL_TO, EMAIL_CC), not in the code.
+  // Client email recipients (from the work instructions, LEGO row). Edit here when Maersk asks for changes.
+  EMAIL_TO: 'jenny.ho@lns.maersk.com',
+  EMAIL_CC: [
+    'w.w.tan@lns.maersk.com',
+    'MCLSG_LEGO_Ecom@lns.maersk.com',
+    'sg-commercial-accmgmt@ninjavan.co',
+    'selly.nisa@ninjavan.co',
+    'fazween.razi@ninjavan.co'
+  ].join(','),
   GREETING_NAME: 'Jenny',
 
   // SLA in calendar days from pickup
@@ -512,11 +520,8 @@ function emailTime_(asAt) {
 function createDraft_(report, asAt, xlsxFile) {
   var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy') + ', ' + emailTime_(asAt);
   var html = buildEmailHtml_(report, asAt);
-  var props = PropertiesService.getScriptProperties();
-  var to = props.getProperty('EMAIL_TO');
-  if (!to) throw new Error('Script property EMAIL_TO is not set (see README).');
-  var draft = GmailApp.createDraft(to, subject, htmlToText_(html), {
-    cc: props.getProperty('EMAIL_CC') || '',
+  var draft = GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), {
+    cc: CONFIG.EMAIL_CC,
     htmlBody: html,
     attachments: [xlsxFile.getBlob()]
   });
@@ -640,13 +645,20 @@ function successMessage_(report, asAt, files, draft) {
     'Folder: ' + files.folderUrl;
 }
 
+/** Sends the alert to Google Chat. With no GCHAT_WEBHOOK_URL set, emails it to you instead. */
 function notifyChat_(text) {
   var url = PropertiesService.getScriptProperties().getProperty('GCHAT_WEBHOOK_URL');
-  if (!url) { Logger.log('GCHAT_WEBHOOK_URL not set. Message was:\n' + text); return; }
-  UrlFetchApp.fetch(url, {
-    method: 'post', contentType: 'application/json; charset=UTF-8',
-    payload: JSON.stringify({ text: text }), muteHttpExceptions: true
-  });
+  if (url) {
+    var res = UrlFetchApp.fetch(url, {
+      method: 'post', contentType: 'application/json; charset=UTF-8',
+      payload: JSON.stringify({ text: text }), muteHttpExceptions: true
+    });
+    if (res.getResponseCode() < 300) return;
+    Logger.log('Google Chat alert failed (' + res.getResponseCode() + '), emailing instead.');
+  }
+  var me = Session.getEffectiveUser().getEmail();
+  var subject = text.split('\n')[0].replace(/\*/g, '');
+  MailApp.sendEmail(me, subject, text.replace(/\*/g, ''));
 }
 
 // ─────────────────────────────── Helpers ───────────────────────────────
