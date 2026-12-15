@@ -3,7 +3,7 @@
 Every Singapore working day (Monday to Friday, skipping Singapore public holidays), between 9am and 10am, this script:
 
 1. Pulls LEGO's open parcels from Redash (SG parcels from query 3182, Malaysia parcels with a read-only SQL).
-2. Builds "LEGO Open Parcels <d Mon yyyy>" (Summary + Open Parcels tabs, same layout as the manual file) and saves it as a Google Sheet and an .xlsx in a dated sub-folder of the Daily Open Parcel Report folder.
+2. Builds "LEGO Open Parcels <d Mon yyyy>" (Summary + Open Parcels tabs, same layout as the manual file) and saves it as a Google Sheet and an .xlsx in the LEGO report Drive folder (no date sub-folders).
 3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" to Jenny with the usual CCs and the .xlsx attached. It never sends.
 4. Tells you it's done: a Google Chat message, or an email to you if no Chat link is set. If anything fails, it tells you the error instead.
 

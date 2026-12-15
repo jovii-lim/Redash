@@ -23,9 +23,9 @@ var CONFIG = {
   REDASH_DATA_SOURCE_ID: 1,         // Core (SG)
   LEGO_SHIPPER_ID: '9418100',       // MAERSK LEGO
 
-  // Daily Open Parcel Report folder (inside MAERSK). Files go into a sub-folder per day.
-  FOLDER_ID: '1ezi9cBFLfggzcEFtUCvjYRAk5pntfrEG',
-  DAY_SUBFOLDER_FORMAT: 'd MMM yyyy', // set to '' to save straight into the folder
+  // Drive folder the files are saved in.
+  FOLDER_ID: '1oYFlgxdDrY0KcI0SrVJTpN3ZiGDrxY_j',
+  DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
   KEEP_GOOGLE_SHEET: true,            // false = keep only the .xlsx
 
   TIME_ZONE: 'Asia/Singapore',
