@@ -204,7 +204,7 @@ function buildMonth_(year, month, opts) {
     .split('{{START}}').join(fmt(start, 'yyyy-MM-dd'))
     .split('{{END}}').join(fmt(end, 'yyyy-MM-dd'));
 
-  const rows = queryMetabase_(sql);
+  const rows = queryMetabase_(sql, 'pickup_date, tracking_id');
   Logger.log('%s: %s parcels from Metabase', fmt(start, 'yyyy-MM'), rows.length);
 
   const metrics = computeMetrics_(rows);
@@ -416,31 +416,52 @@ function readApproval_(token) {
 // Metabase
 // ------------------------------------------------------------------
 
-function queryMetabase_(sql) {
+/**
+ * Runs a SQL query in Metabase and returns every row as {column: value}.
+ * Uses the normal query endpoint (/api/dataset), which only needs "create queries" access,
+ * not "download results". That endpoint returns at most 2,000 rows per call, so the
+ * query is fetched in pages of 2,000 using orderBy for a stable order.
+ */
+function queryMetabase_(sql, orderBy) {
   const key = PropertiesService.getScriptProperties().getProperty('METABASE_API_KEY');
   if (!key) throw new Error('Script property METABASE_API_KEY is not set.');
   if (CONFIG.METABASE_URL.indexOf('YOUR-METABASE-HOST') >= 0) throw new Error('Set CONFIG.METABASE_URL first.');
 
-  const query = { database: CONFIG.METABASE_DATABASE_ID, type: 'native', native: { query: sql } };
-  // /api/dataset/csv returns all rows (the plain /api/dataset endpoint stops at 2,000).
-  const resp = UrlFetchApp.fetch(CONFIG.METABASE_URL + '/api/dataset/csv', {
+  const PAGE = 2000;
+  const out = [];
+  for (let offset = 0; ; offset += PAGE) {
+    const pageSql = 'SELECT * FROM (\n' + sql + '\n) q ORDER BY ' + orderBy + ' OFFSET ' + offset + ' LIMIT ' + PAGE;
+    const page = metabaseDataset_(key, pageSql);
+    out.push.apply(out, page);
+    if (page.length < PAGE) break;
+  }
+  return out;
+}
+
+function metabaseDataset_(key, sql) {
+  const resp = UrlFetchApp.fetch(CONFIG.METABASE_URL + '/api/dataset', {
     method: 'post',
+    contentType: 'application/json',
     headers: { 'x-api-key': key },
-    payload: { query: JSON.stringify(query), format_rows: 'false' },
+    payload: JSON.stringify({ database: CONFIG.METABASE_DATABASE_ID, type: 'native', native: { query: sql } }),
     muteHttpExceptions: true,
   });
   const code = resp.getResponseCode();
-  const text = resp.getContentText('UTF-8').replace(/^\uFEFF/, '');
-  if (code === 403) throw new Error('Metabase says this API key may not run SQL on database ' + CONFIG.METABASE_DATABASE_ID +
-    '. Ask a Metabase admin to give the API key\'s group native (SQL) query access to it. Run checkMetabaseAccess() to see what the key can use.');
-  if (code >= 300) throw new Error('Metabase HTTP ' + code + ': ' + text.slice(0, 500));
-  if (/^\s*\{/.test(text) && text.indexOf('"error"') >= 0) throw new Error('Metabase query error: ' + text.slice(0, 500));
+  const text = resp.getContentText('UTF-8');
+  let body = null;
+  try { body = JSON.parse(text); } catch (e) { /* not JSON */ }
+  const errMsg = body && (body.error || body.message) ? String(body.error || body.message).split('\n')[0] : text.slice(0, 500);
+  if (code === 403 || (body && body.error_type === 'missing-required-permissions')) {
+    throw new Error('Metabase refused the query (no permission) on database ' + CONFIG.METABASE_DATABASE_ID + ': ' + errMsg.slice(0, 300) +
+      ' Run checkMetabaseAccess() to see what the API key can use.');
+  }
+  if (code >= 300 || !body) throw new Error('Metabase HTTP ' + code + ': ' + errMsg.slice(0, 500));
+  if (body.status === 'failed' || body.error) throw new Error('Metabase query error: ' + errMsg.slice(0, 500));
 
-  const csv = Utilities.parseCsv(text);
-  const header = csv.shift();
-  return csv.filter(r => r.length > 1).map(r => {
+  const cols = body.data.cols.map(c => c.name);
+  return body.data.rows.map(r => {
     const o = {};
-    header.forEach((h, i) => { o[h] = r[i]; });
+    cols.forEach((h, i) => { o[h] = r[i] === null || r[i] === undefined ? '' : r[i]; });
     return o;
   });
 }
@@ -786,5 +807,5 @@ LEFT JOIN p ON p.order_id = m.order_id AND p.rn = 1
 LEFT JOIN datalake_driver_prod_gl.failure_reasons f1 ON f1.id = m.a1_fr
 LEFT JOIN datalake_driver_prod_gl.failure_reasons f2 ON f2.id = m.a2_fr
 LEFT JOIN datalake_driver_prod_gl.failure_reasons f3 ON f3.id = m.a3_fr
-ORDER BY m.pickup_date, m.tracking_id
-`;
+`;  // sorted and paged by queryMetabase_
+
