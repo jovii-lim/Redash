@@ -307,8 +307,13 @@ function writeWorkbook_(report, asAt) {
   var list = ss.insertSheet('Open Parcels');
 
   writeOpenParcels_(list, report.parcels);
-  writeSummary_(ss, summary, report, asAt);
+  var layout = writeSummary_(ss, summary, report, asAt);
   ss.setActiveSheet(summary);
+  SpreadsheetApp.flush();
+
+  // Widen every column to fit its longest value, so nothing shows as ##### or gets cut off.
+  fitColumns_(list, 1, list.getLastRow(), [], [20, 15, 15, 14, 28, 42, 11, 14, 14, 13, 13]);
+  fitColumns_(summary, 4, layout.lastTableRow, layout.titleRows, [2, 22, 18, 16, 16, 16, 22, 44]);
   SpreadsheetApp.flush();
 
   var folder = targetFolder_(asAt);
@@ -348,7 +353,6 @@ function writeOpenParcels_(sh, parcels) {
   sh.getRange(1, 1, 1, headers.length).setValues([headers]);
   styleHeader_(sh.getRange(1, 1, 1, headers.length));
   sh.setFrozenRows(1);
-  [20, 15, 15, 14, 28, 42, 11, 14, 14, 13, 13].forEach(function (w, i) { sh.setColumnWidth(i + 1, w * 7 + 5); });
 
   if (!parcels.length) { sh.getRange(2, 1).setValue('No open parcels'); return; }
   var rows = parcels.map(function (p, i) {
@@ -377,7 +381,6 @@ function writeOpenParcels_(sh, parcels) {
 function writeSummary_(ss, sh, report, asAt) {
   var P = report.parcels;
   sh.setHiddenGridlines(true);
-  [2, 22, 18, 16, 16, 16, 22, 44].forEach(function (w, i) { sh.setColumnWidth(i + 1, w * 7 + 5); });
   sh.getRange('A:H').setFontSize(10);
 
   sh.getRange('B2').setValue('LEGO x Ninja Van: Open Parcel Status').setFontSize(14).setFontWeight('bold').setFontColor(CONFIG.BRAND_RED);
@@ -387,6 +390,7 @@ function writeSummary_(ss, sh, report, asAt) {
 
   var OP = "'Open Parcels'!";
   var row = 7;
+  var titleRows = [row];
 
   // 1. Open parcels by service
   sh.getRange(row, 2).setValue('1. Open parcels by service').setFontSize(11).setFontWeight('bold');
@@ -413,6 +417,7 @@ function writeSummary_(ss, sh, report, asAt) {
 
   // 2. Open parcels by SLA due date
   row += 2;
+  titleRows.push(row);
   sh.getRange(row, 2).setValue('2. Open parcels by SLA due date').setFontSize(11).setFontWeight('bold');
   row++;
   sh.getRange(row, 2, 1, 6).setValues([['SLA Due Date', 'SG Delivery', 'MY (West)', 'MY (East)', 'SG Return', 'Total']]);
@@ -443,6 +448,7 @@ function writeSummary_(ss, sh, report, asAt) {
   // 3. Parcels past SLA
   row += 2;
   var past = P.filter(function (p) { return p.slaStatus === 'Past SLA'; });
+  titleRows.push(row);
   row = parcelTable_(sh, row, '3. Parcels past SLA',
     ['Tracking ID', 'Pickup Date', 'SLA Due Date', 'Days to SLA Due', 'Last Scanned Hub', 'Current Status', 'Remarks'],
     past.map(function (p) { return [p.trackingId, p.pickup, p.slaDue, null, p.hub, p.status, p.remarks]; }), 3);
@@ -451,12 +457,15 @@ function writeSummary_(ss, sh, report, asAt) {
   row += 2;
   var risk = P.filter(function (p) { return p.atRisk; })
     .sort(function (a, b) { return (a.slaDue - b.slaDue) || (a.trackingId < b.trackingId ? -1 : 1); });
+  titleRows.push(row);
   row = parcelTable_(sh, row, '4. Parcels at risk of breaching SLA',
     ['Tracking ID', 'Service', 'SLA Due Date', 'Days to SLA Due', 'Last Scanned Hub', 'Current Status', 'Remarks'],
     risk.map(function (p) {
       var svc = p.service === 'MY Delivery' ? 'MY Delivery (' + p.region.split(' ')[0] + ')' : p.service;
       return [p.trackingId, svc, p.slaDue, null, p.hub, p.status, p.remarks];
     }), 4);
+
+  var lastTableRow = row;
 
   // Notes
   row += 2;
@@ -468,6 +477,7 @@ function writeSummary_(ss, sh, report, asAt) {
     'Highlighted row in section 2: parcels due today.'
   ];
   notes.forEach(function (t, i) { sh.getRange(row + 1 + i, 2).setValue(t).setFontSize(9).setFontColor('#555555'); });
+  return { titleRows: titleRows, lastTableRow: lastTableRow };
 }
 
 /** Grey "Total" row. The first `blanks` columns after the label stay empty (e.g. the SLA column). */
@@ -502,6 +512,27 @@ function parcelTable_(sh, row, title, headers, rows, firstDateCol) {
   for (var c = firstDateCol; c <= 4; c++) sh.getRange(start, c, rows.length, 1).setNumberFormat('dd mmm yyyy');
   sh.getRange(start, 5, rows.length, 1).setNumberFormat(DAYS_FORMAT).setHorizontalAlignment('center');
   return start + rows.length - 1;
+}
+
+/**
+ * Sets each column wide enough for the longest value shown in rows firstRow..lastRow
+ * (skipping skipRows, e.g. section titles that may run across columns).
+ * minChars gives a minimum width per column, in characters.
+ */
+function fitColumns_(sh, firstRow, lastRow, skipRows, minChars) {
+  var lastCol = Math.max(sh.getLastColumn(), minChars.length);
+  if (lastRow < firstRow) lastRow = firstRow;
+  var shown = sh.getRange(firstRow, 1, lastRow - firstRow + 1, lastCol).getDisplayValues();
+  for (var c = 0; c < lastCol; c++) {
+    var longest = minChars[c] || 0;
+    for (var r = 0; r < shown.length; r++) {
+      if (skipRows.indexOf(firstRow + r) >= 0) continue;
+      longest = Math.max(longest, String(shown[r][c]).length);
+    }
+    // ~8px per character at 10pt plus padding; bold headers and Excel's own rounding are covered by the padding.
+    var px = longest <= 2 ? 16 : Math.min(longest, 70) * 8 + 24;
+    sh.setColumnWidth(c + 1, px);
+  }
 }
 
 function uniqueDates_(dates) {
