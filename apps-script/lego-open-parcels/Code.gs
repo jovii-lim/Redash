@@ -10,7 +10,7 @@
  *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" with an Excel copy attached
  *   4. Posts a Google Chat message to tell you it's done (or that it failed)
  *
- * Nothing is ever sent to the client: you check the draft and press Send yourself.
+ * With SEND_EMAIL_DIRECTLY on, the email goes straight to the client. Set it to false to get a Gmail draft instead.
  * Nothing is saved or changed in Redash: the script only runs queries.
  *
  * One-time setup: see README.md (set REDASH_API_KEY, optionally GCHAT_WEBHOOK_URL, then run setupDailyTrigger).
@@ -39,6 +39,7 @@ var CONFIG = {
     'selly.nisa@ninjavan.co',
     'fazween.razi@ninjavan.co'
   ].join(','),
+  SEND_EMAIL_DIRECTLY: true,          // false = create a Gmail draft for you to check and send
   GREETING_NAME: 'Jenny',
 
   // SLA in calendar days from pickup
@@ -549,12 +550,13 @@ function emailTime_(asAt) {
 function createDraft_(report, asAt, xlsxBlob) {
   var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy');
   var html = buildEmailHtml_(report, asAt);
-  var draft = GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), {
-    cc: CONFIG.EMAIL_CC,
-    htmlBody: html,
-    attachments: [xlsxBlob]
-  });
-  return { id: draft.getId(), subject: subject };
+  var options = { cc: CONFIG.EMAIL_CC, htmlBody: html, attachments: [xlsxBlob] };
+  if (CONFIG.SEND_EMAIL_DIRECTLY) {
+    GmailApp.sendEmail(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
+    return { sent: true, subject: subject };
+  }
+  GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
+  return { sent: false, subject: subject };
 }
 
 function plural_(n, one, many) { return n === 1 ? one : many; }
@@ -670,7 +672,8 @@ function successMessage_(report, asAt, files, draft) {
     '• Past SLA: ' + count(function (p) { return p.slaStatus === 'Past SLA'; }) + '\n' +
     '• Due today: ' + count(function (p) { return p.slaStatus === 'Due today'; }) + '\n' +
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
-    'Draft in Gmail: "' + draft.subject + '" – please check and send.\n' +
+    (draft.sent ? 'Email sent to the client: "' + draft.subject + '"\n'
+                : 'Draft in Gmail: "' + draft.subject + '" – please check and send.\n') +
     'Sheet: ' + files.sheetUrl + '\n' +
     'Folder: ' + files.folderUrl;
 }

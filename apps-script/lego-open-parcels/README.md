@@ -4,7 +4,7 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
 
 1. Pulls LEGO's open parcels from Redash (SG parcels from query 3182, Malaysia parcels with a read-only SQL).
 2. Builds "LEGO Open Parcels <d Mon yyyy>" (Summary + Open Parcels tabs, same layout as the manual file) and saves it as a Google Sheet in the LEGO report Drive folder (no date sub-folders).
-3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" to Jenny with the usual CCs and an Excel copy attached (the Excel copy is not saved in Drive). It never sends.
+3. Sends the email "LEGO Open Parcel Update as at <d Mon yyyy>" to Jenny with the usual CCs and an Excel copy attached (the Excel copy is not saved in Drive). To get a draft to check first instead, set `SEND_EMAIL_DIRECTLY: false` at the top of `Code.gs`.
 4. Tells you it's done: a Google Chat message, or an email to you if no Chat link is set. If anything fails, it tells you the error instead.
 
 ## One-time setup (about 10 minutes)
@@ -16,7 +16,7 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
    - `REDASH_API_KEY`: your personal key from Redash (click your name, top right > Edit Profile > API Key).
    - `GCHAT_WEBHOOK_URL` (optional – without it, the "done" alert comes to your own email instead): in Google Chat, open the space you want the alert in (a space with only you is fine) > space name > Apps & integrations > Webhooks > Add webhook > copy the URL.
 5. In the editor, choose `testChatAlert` and click **Run**. Approve the permissions. You should get a Chat message (or an email, if you skipped the Chat link).
-6. Choose `runReport` and click **Run**. Check the folder, the sheet and the Gmail draft.
+6. Before the first test, set `SEND_EMAIL_DIRECTLY: false` so the test makes a draft, not a real email to Maersk. Choose `runReport` and click **Run**. Check the folder, the sheet and the Gmail draft. Then set it back to `true`.
 7. Choose `setupDailyTrigger` and click **Run**. Done: it now runs by itself every working day.
 
 ## Things to check each day
