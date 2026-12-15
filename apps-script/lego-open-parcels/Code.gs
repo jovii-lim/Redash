@@ -26,7 +26,7 @@ var CONFIG = {
   // Drive folder the files are saved in.
   FOLDER_ID: '1oYFlgxdDrY0KcI0SrVJTpN3ZiGDrxY_j',
   DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
-  KEEP_GOOGLE_SHEET: true,            // false = keep only the .xlsx
+  KEEP_GOOGLE_SHEET: false,           // true = also keep the Google Sheet version
 
   TIME_ZONE: 'Asia/Singapore',
   RUN_HOUR: 9,                        // the daily trigger fires between 9:00 and 10:00 SGT
@@ -673,6 +673,7 @@ function successMessage_(report, asAt, files, draft) {
     '• Due today: ' + count(function (p) { return p.slaStatus === 'Due today'; }) + '\n' +
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
     'Draft in Gmail: "' + draft.subject + '" – please check and send.\n' +
+    'Excel file: ' + files.xlsx.getUrl() + '\n' +
     (files.sheetUrl ? 'Sheet: ' + files.sheetUrl + '\n' : '') +
     'Folder: ' + files.folderUrl;
 }
