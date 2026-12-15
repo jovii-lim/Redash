@@ -6,8 +6,8 @@
  *        - SG parcels: saved query 3182 "Commercial shipper health monitor" (Global Shipper ID 9418100)
  *        - MY parcels: a read-only ad-hoc SQL on Core (SG) for LEGO orders going to Malaysia
  *   2. Builds the "LEGO Open Parcels <d Mon yyyy>" workbook (Summary + Open Parcels tabs),
- *      saves it as a Google Sheet and an .xlsx in the Daily Open Parcel Report folder
- *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" with the .xlsx attached
+ *      saves it as a Google Sheet in the Drive folder (an Excel copy is made only for the email)
+ *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" with an Excel copy attached
  *   4. Posts a Google Chat message to tell you it's done (or that it failed)
  *
  * Nothing is ever sent to the client: you check the draft and press Send yourself.
@@ -26,7 +26,6 @@ var CONFIG = {
   // Drive folder the files are saved in.
   FOLDER_ID: '1oYFlgxdDrY0KcI0SrVJTpN3ZiGDrxY_j',
   DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
-  KEEP_GOOGLE_SHEET: false,           // true = also keep the Google Sheet version
 
   TIME_ZONE: 'Asia/Singapore',
   RUN_HOUR: 9,                        // the daily trigger fires between 9:00 and 10:00 SGT
@@ -88,7 +87,7 @@ function runReport() {
     var data = pullFromRedash_();
     var report = buildReport_(data.sg, data.my, asAt);
     var files = writeWorkbook_(report, asAt);
-    var draft = createDraft_(report, asAt, files.xlsx);
+    var draft = createDraft_(report, asAt, files.xlsxBlob);
     notifyChat_(successMessage_(report, asAt, files, draft));
   } catch (e) {
     notifyChat_('❌ LEGO open parcel report failed (' + fmt_(asAt, 'd MMM yyyy, h:mm a') + '): ' +
@@ -324,10 +323,9 @@ function writeWorkbook_(report, asAt) {
     'https://docs.google.com/spreadsheets/d/' + ss.getId() + '/export?format=xlsx',
     { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } }
   ).getBlob().setName(name + '.xlsx');
-  var xlsxFile = folder.createFile(xlsxBlob);
 
-  if (!CONFIG.KEEP_GOOGLE_SHEET) sheetFile.setTrashed(true);
-  return { name: name, sheetUrl: CONFIG.KEEP_GOOGLE_SHEET ? ss.getUrl() : null, xlsx: xlsxFile, folderUrl: folder.getUrl() };
+  // Only the Google Sheet is kept in Drive. The .xlsx exists only as the email attachment.
+  return { name: name, sheetUrl: ss.getUrl(), xlsxBlob: xlsxBlob, folderUrl: folder.getUrl() };
 }
 
 function targetFolder_(asAt) {
@@ -548,13 +546,13 @@ function emailTime_(asAt) {
   return t.replace(':00', '');
 }
 
-function createDraft_(report, asAt, xlsxFile) {
+function createDraft_(report, asAt, xlsxBlob) {
   var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy');
   var html = buildEmailHtml_(report, asAt);
   var draft = GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), {
     cc: CONFIG.EMAIL_CC,
     htmlBody: html,
-    attachments: [xlsxFile.getBlob()]
+    attachments: [xlsxBlob]
   });
   return { id: draft.getId(), subject: subject };
 }
@@ -673,8 +671,7 @@ function successMessage_(report, asAt, files, draft) {
     '• Due today: ' + count(function (p) { return p.slaStatus === 'Due today'; }) + '\n' +
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
     'Draft in Gmail: "' + draft.subject + '" – please check and send.\n' +
-    'Excel file: ' + files.xlsx.getUrl() + '\n' +
-    (files.sheetUrl ? 'Sheet: ' + files.sheetUrl + '\n' : '') +
+    'Sheet: ' + files.sheetUrl + '\n' +
     'Folder: ' + files.folderUrl;
 }
 
