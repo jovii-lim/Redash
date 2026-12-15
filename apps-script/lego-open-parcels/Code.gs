@@ -5,9 +5,9 @@
  *   1. Pulls LEGO's open parcels from Redash
  *        - SG parcels: saved query 3182 "Commercial shipper health monitor" (Global Shipper ID 9418100)
  *        - MY parcels: a read-only ad-hoc SQL on Core (SG) for LEGO orders going to Malaysia
- *   2. Builds the "LEGO Open Parcels <d Mon yyyy> <HHMM>hrs" workbook (Summary + Open Parcels tabs),
+ *   2. Builds the "LEGO Open Parcels <d Mon yyyy>" workbook (Summary + Open Parcels tabs),
  *      saves it as a Google Sheet and an .xlsx in the Daily Open Parcel Report folder
- *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>, <time>" with the .xlsx attached
+ *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" with the .xlsx attached
  *   4. Posts a Google Chat message to tell you it's done (or that it failed)
  *
  * Nothing is ever sent to the client: you check the draft and press Send yourself.
@@ -300,7 +300,7 @@ var BREACH_FORMULA =
 var DAYS_FORMAT = '"In "0" day(s)";0" day(s) overdue";"Due today"';
 
 function writeWorkbook_(report, asAt) {
-  var name = 'LEGO Open Parcels ' + fmt_(asAt, 'd MMM yyyy') + ' ' + fmt_(asAt, 'HHmm') + 'hrs';
+  var name = 'LEGO Open Parcels ' + fmt_(asAt, 'd MMM yyyy');
   var ss = SpreadsheetApp.create(name);
   ss.setSpreadsheetTimeZone(CONFIG.TIME_ZONE);
   var summary = ss.getSheets()[0].setName('Summary');
@@ -549,7 +549,7 @@ function emailTime_(asAt) {
 }
 
 function createDraft_(report, asAt, xlsxFile) {
-  var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy') + ', ' + emailTime_(asAt);
+  var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy');
   var html = buildEmailHtml_(report, asAt);
   var draft = GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), {
     cc: CONFIG.EMAIL_CC,
