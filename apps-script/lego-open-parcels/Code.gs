@@ -621,12 +621,13 @@ function buildEmailHtml_(report, asAt) {
     hl('Parcels past SLA (' + past.length + ')') + li([past.length ? groupSentence_(past, true) : 'None.']) +
     hl('Parcels due today (' + due.length + ')') + li([due.length ? groupSentence_(due, false) : 'None.']) +
     '<p>The full list with each parcel\'s status is in the attached file.</p>' +
-    '<p>Thank you.</p></div>';
+    '<p>Thank you.</p>' +
+    '<p>Regards,<br>Ninja Van</p></div>';
 }
 
 function escapeHtml_(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 function htmlToText_(html) {
-  return html.replace(/<li>/g, '\n• ').replace(/<\/(p|ul)>/g, '\n\n').replace(/<[^>]+>/g, '')
+  return html.replace(/<br>/g, '\n').replace(/<li>/g, '\n• ').replace(/<\/(p|ul)>/g, '\n\n').replace(/<[^>]+>/g, '')
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\n{3,}/g, '\n\n').trim();
 }
 
