@@ -80,15 +80,41 @@ function dailyRun() {
   runReport();
 }
 
-/** Builds the report right now, whatever the day. Use this to test or for a re-run. */
+/** Builds the report right now, whatever the day, and SENDS it to the client. Use for a re-run. */
 function runReport() {
+  runReport_(false);
+}
+
+/**
+ * TEST: does everything the 8am run does (Redash, sheet, email, alert), but the email goes
+ * only to you, with "[TEST]" in the subject, and the test sheet is moved to the bin afterwards.
+ * Nobody at Maersk receives anything.
+ */
+function testSendToMe() {
+  runReport_(true);
+  checkSchedule();
+}
+
+/** Logs whether tomorrow is a working day and whether the 8am trigger is set up. */
+function checkSchedule() {
+  var tomorrow = new Date(Date.now() + 864e5);
+  var holiday = getSgPublicHolidayName_(tomorrow);
+  var triggers = ScriptApp.getProjectTriggers().filter(function (t) { return t.getHandlerFunction() === 'dailyRun'; });
+  Logger.log('Tomorrow (' + fmt_(tomorrow, 'EEE d MMM yyyy') + '): ' +
+    (isSgWorkingDay_(tomorrow) ? 'working day – the report WILL be sent around ' + CONFIG.RUN_HOUR + 'am.'
+      : 'NOT a working day' + (holiday ? ' (' + holiday + ')' : '') + ' – nothing will be sent.'));
+  Logger.log(triggers.length ? 'Daily trigger: set up.' : 'Daily trigger: MISSING – run setupDailyTrigger.');
+}
+
+function runReport_(testOnly) {
   var asAt = new Date();
   try {
     var data = pullFromRedash_();
     var report = buildReport_(data.sg, data.my, asAt);
     var files = writeWorkbook_(report, asAt);
-    var draft = createDraft_(report, asAt, files.xlsxBlob);
-    notifyChat_(successMessage_(report, asAt, files, draft));
+    var draft = createDraft_(report, asAt, files.xlsxBlob, testOnly);
+    if (testOnly) DriveApp.getFileById(files.sheetId).setTrashed(true);
+    notifyChat_((testOnly ? '[TEST – sent only to you] ' : '') + successMessage_(report, asAt, files, draft));
   } catch (e) {
     notifyChat_('❌ LEGO open parcel report failed (' + fmt_(asAt, 'd MMM yyyy, h:mm a') + '): ' +
       e.message + '\nRun runReport() in Apps Script to retry.');
@@ -326,7 +352,7 @@ function writeWorkbook_(report, asAt) {
   ).getBlob().setName(name + '.xlsx');
 
   // Only the Google Sheet is kept in Drive. The .xlsx exists only as the email attachment.
-  return { name: name, sheetUrl: ss.getUrl(), xlsxBlob: xlsxBlob, folderUrl: folder.getUrl() };
+  return { name: name, sheetId: ss.getId(), sheetUrl: ss.getUrl(), xlsxBlob: xlsxBlob, folderUrl: folder.getUrl() };
 }
 
 function targetFolder_(asAt) {
@@ -547,10 +573,17 @@ function emailTime_(asAt) {
   return t.replace(':00', '');
 }
 
-function createDraft_(report, asAt, xlsxBlob) {
+function createDraft_(report, asAt, xlsxBlob, testOnly) {
   var subject = 'LEGO Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy');
   var html = buildEmailHtml_(report, asAt);
   var options = { cc: CONFIG.EMAIL_CC, htmlBody: html, attachments: [xlsxBlob] };
+  if (testOnly) {
+    // Test: only to you, no CC.
+    subject = '[TEST] ' + subject;
+    GmailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, htmlToText_(html),
+      { htmlBody: html, attachments: [xlsxBlob] });
+    return { sent: true, subject: subject };
+  }
   if (CONFIG.SEND_EMAIL_DIRECTLY) {
     GmailApp.sendEmail(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
     return { sent: true, subject: subject };
@@ -672,7 +705,7 @@ function successMessage_(report, asAt, files, draft) {
     '• Past SLA: ' + count(function (p) { return p.slaStatus === 'Past SLA'; }) + '\n' +
     '• Due today: ' + count(function (p) { return p.slaStatus === 'Due today'; }) + '\n' +
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
-    (draft.sent ? 'Email sent to the client: "' + draft.subject + '"\n'
+    (draft.sent ? 'Email sent: "' + draft.subject + '"\n'
                 : 'Draft in Gmail: "' + draft.subject + '" – please check and send.\n') +
     'Sheet: ' + files.sheetUrl + '\n' +
     'Folder: ' + files.folderUrl;
