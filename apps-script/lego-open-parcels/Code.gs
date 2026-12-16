@@ -7,7 +7,7 @@
  *        - MY parcels: a read-only ad-hoc SQL on Core (SG) for LEGO orders going to Malaysia
  *   2. Builds the "LEGO Open Parcels <d Mon yyyy>" workbook (Summary + Open Parcels tabs),
  *      saves it as a Google Sheet in the Drive folder (an Excel copy is made only for the email)
- *   3. Creates the Gmail draft "LEGO Open Parcel Update as at <d Mon yyyy>" with an Excel copy attached
+ *   3. Emails "LEGO Open Parcel Update as at <d Mon yyyy>" to the recipients with an Excel copy attached, before 9am
  *   4. Posts a Google Chat message to tell you it's done (or that it failed)
  *
  * With SEND_EMAIL_DIRECTLY on, the email goes straight to the client. Set it to false to get a Gmail draft instead.
@@ -28,16 +28,15 @@ var CONFIG = {
   DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
 
   TIME_ZONE: 'Asia/Singapore',
-  RUN_HOUR: 9,                        // the daily trigger fires between 9:00 and 10:00 SGT
+  RUN_HOUR: 8,                        // starts around 8:00-8:15 SGT so the email is out before 9am
+  RUN_MINUTE: 0,
 
   // Client email recipients (from the work instructions, LEGO row). Edit here when Maersk asks for changes.
   EMAIL_TO: 'jenny.ho@lns.maersk.com',
   EMAIL_CC: [
     'w.w.tan@lns.maersk.com',
     'MCLSG_LEGO_Ecom@lns.maersk.com',
-    'sg-commercial-accmgmt@ninjavan.co',
-    'selly.nisa@ninjavan.co',
-    'fazween.razi@ninjavan.co'
+    'sg-commercial-accmgmt@ninjavan.co'
   ].join(','),
   SEND_EMAIL_DIRECTLY: true,          // false = create a Gmail draft for you to check and send
   GREETING_NAME: 'Jenny',
@@ -102,9 +101,10 @@ function setupDailyTrigger() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'dailyRun') ScriptApp.deleteTrigger(t);
   });
-  ScriptApp.newTrigger('dailyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR)
+  // Google runs daily triggers within about 15 minutes of the set time, so this starts around 8:00-8:15.
+  ScriptApp.newTrigger('dailyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR).nearMinute(CONFIG.RUN_MINUTE)
     .inTimezone(CONFIG.TIME_ZONE).create();
-  Logger.log('Daily trigger set for ' + CONFIG.RUN_HOUR + ':00–' + (CONFIG.RUN_HOUR + 1) + ':00 ' + CONFIG.TIME_ZONE);
+  Logger.log('Daily trigger set for about ' + CONFIG.RUN_HOUR + ':' + ('0' + CONFIG.RUN_MINUTE).slice(-2) + ' ' + CONFIG.TIME_ZONE);
 }
 
 /** Sends a test message to Google Chat so you can check the webhook. */

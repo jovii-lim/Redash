@@ -1,6 +1,6 @@
 # LEGO Open Parcel Report – Apps Script
 
-Every Singapore working day (Monday to Friday, skipping Singapore public holidays), between 9am and 10am, this script:
+Every Singapore working day (Monday to Friday, skipping Singapore public holidays), at about 8am (so the email is out before 9am), this script:
 
 1. Pulls LEGO's open parcels from Redash (SG parcels from query 3182, Malaysia parcels with a read-only SQL).
 2. Builds "LEGO Open Parcels <d Mon yyyy>" (Summary + Open Parcels tabs, same layout as the manual file) and saves it as a Google Sheet in the LEGO report Drive folder (no date sub-folders).
@@ -17,7 +17,7 @@ Every Singapore working day (Monday to Friday, skipping Singapore public holiday
    - `GCHAT_WEBHOOK_URL` (optional – without it, the "done" alert comes to your own email instead): in Google Chat, open the space you want the alert in (a space with only you is fine) > space name > Apps & integrations > Webhooks > Add webhook > copy the URL.
 5. In the editor, choose `testChatAlert` and click **Run**. Approve the permissions. You should get a Chat message (or an email, if you skipped the Chat link).
 6. Before the first test, set `SEND_EMAIL_DIRECTLY: false` so the test makes a draft, not a real email to Maersk. Choose `runReport` and click **Run**. Check the folder, the sheet and the Gmail draft. Then set it back to `true`.
-7. Choose `setupDailyTrigger` and click **Run**. Done: it now runs by itself every working day.
+7. Choose `setupDailyTrigger` and click **Run**. (If you set it up before, run it again so the new 8am time takes effect.) Done: it now runs by itself every working day.
 
 ## Things to check each day
 
