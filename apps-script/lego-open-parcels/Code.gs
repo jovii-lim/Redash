@@ -594,6 +594,7 @@ function createDraft_(report, asAt, xlsxBlob, testOnly) {
     subject = '[TEST] ' + subject;
     GmailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, htmlToText_(html),
       { htmlBody: html, attachments: [xlsxBlob] });
+    showInInbox_(subject);
     return { sent: true, subject: subject };
   }
   if (CONFIG.SEND_EMAIL_DIRECTLY) {
@@ -602,6 +603,15 @@ function createDraft_(report, asAt, xlsxBlob, testOnly) {
   }
   GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
   return { sent: false, subject: subject };
+}
+
+/** Your Gmail filters may file the test email under a label and skip the inbox. Put it back in the inbox. */
+function showInInbox_(subject) {
+  for (var i = 0; i < 6; i++) {
+    Utilities.sleep(5000);
+    var threads = GmailApp.search('subject:"' + subject.replace(/"/g, '') + '" newer_than:1d', 0, 1);
+    if (threads.length) { threads[0].moveToInbox(); return; }
+  }
 }
 
 function plural_(n, one, many) { return n === 1 ? one : many; }
