@@ -87,7 +87,7 @@ function runReport() {
 
 /**
  * TEST: does everything the 8am run does (Redash, sheet, email, alert), but the email goes
- * only to you, with "[TEST]" in the subject, and the test sheet is moved to the bin afterwards.
+ * only to you, with "[TEST]" in the subject. The sheet is kept in the folder, same as the real run.
  * Nobody at Maersk receives anything.
  */
 function testSendToMe() {
@@ -113,7 +113,6 @@ function runReport_(testOnly) {
     var report = buildReport_(data.sg, data.my, asAt);
     var files = writeWorkbook_(report, asAt);
     var draft = createDraft_(report, asAt, files.xlsxBlob, testOnly);
-    if (testOnly) { DriveApp.getFileById(files.sheetId).setTrashed(true); files.sheetUrl = null; }
     notifyChat_((testOnly ? '[TEST – sent only to you] ' : '') + successMessage_(report, asAt, files, draft));
   } catch (e) {
     notifyChat_('❌ LEGO open parcel report failed (' + fmt_(asAt, 'd MMM yyyy, h:mm a') + '): ' +
@@ -720,7 +719,7 @@ function successMessage_(report, asAt, files, draft) {
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
     (draft.sent ? 'Email sent: "' + draft.subject + '"\n'
                 : 'Draft in Gmail: "' + draft.subject + '" – please check and send.\n') +
-    (files.sheetUrl ? 'Sheet: ' + files.sheetUrl : 'Sheet: test copy moved to the bin (the real 8am run keeps it)') + '\n' +
+    'Sheet: ' + files.sheetUrl + '\n' +
     'Folder: ' + files.folderUrl;
 }
 

@@ -19,7 +19,7 @@ Use a **separate** Apps Script project from LEGO, so each has its own schedule.
 4. Project Settings > **Script Properties** > add:
    - `REDASH_API_KEY`: the same Redash key you used for LEGO.
    - `GCHAT_WEBHOOK_URL` (optional): the same Chat link as LEGO, or leave it out to get the alert by email.
-5. Choose `testSendToMe` and click **Run**. Approve the permissions. It does the whole run but emails only you, with "[TEST]" in the subject, and bins the test sheet. Check the email, the attachment and the log at the bottom.
+5. Choose `testSendToMe` and click **Run**. Approve the permissions. It does the whole run but emails only you, with "[TEST]" in the subject. The sheet is saved in the folder like a real run. Check the email, the attachment and the log at the bottom.
 6. Choose `setupDailyTrigger` and click **Run**. Done: it now runs by itself every working day.
 
 ## Good to know
