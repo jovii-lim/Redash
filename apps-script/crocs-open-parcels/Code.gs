@@ -23,7 +23,7 @@ var CONFIG = {
   SHIPPER_ID: '11523390',           // MAERSK CROCS
 
   // Drive folder the files are saved in.
-  FOLDER_ID: '1oYFlgxdDrY0KcI0SrVJTpN3ZiGDrxY_j',
+  FOLDER_ID: '17sgtRL7bHAYmXIInOZXCEvu443tf_SxC',   // Crocs folder
   DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
 
   TIME_ZONE: 'Asia/Singapore',
