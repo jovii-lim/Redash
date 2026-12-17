@@ -1,0 +1,680 @@
+/**
+ * Crocs Open Parcel Report – daily automation
+ *
+ * Every Singapore working day (Mon–Fri, not a Singapore public holiday) this script:
+ *   1. Pulls Crocs' open parcels from Redash: saved query 3182 "Commercial shipper health monitor"
+ *      (Global Shipper ID 11523390, MAERSK CROCS). Singapore only.
+ *   2. Builds the "Crocs Open Parcels <d Mon yyyy>" workbook (Summary + Open Parcels tabs),
+ *      saves it as a Google Sheet in the Drive folder (an Excel copy is made only for the email)
+ *   3. Emails "Crocs Open Parcel Update as at <d Mon yyyy>" to the recipients with an Excel copy attached, before 9am
+ *   4. Posts a Google Chat message (or emails you) to say it's done, or that it failed
+ *
+ * With SEND_EMAIL_DIRECTLY on, the email goes straight to the client. Set it to false to get a Gmail draft instead.
+ * Nothing is saved or changed in Redash: the script only runs queries.
+ *
+ * One-time setup: see README.md (set REDASH_API_KEY, optionally GCHAT_WEBHOOK_URL, then run setupDailyTrigger).
+ */
+
+// ─────────────────────────────── Settings ───────────────────────────────
+var CONFIG = {
+  ACCOUNT: 'Crocs',
+  REDASH_BASE_URL: 'https://redash-sg.ninjavan.co',
+  REDASH_QUERY_ID: 3182,            // Commercial shipper health monitor
+  SHIPPER_ID: '11523390',           // MAERSK CROCS
+
+  // Drive folder the files are saved in.
+  FOLDER_ID: '1oYFlgxdDrY0KcI0SrVJTpN3ZiGDrxY_j',
+  DAY_SUBFOLDER_FORMAT: '',          // e.g. 'd MMM yyyy' to save into a sub-folder per day
+
+  TIME_ZONE: 'Asia/Singapore',
+  RUN_HOUR: 8,                        // starts around 8:00-8:15 SGT so the email is out before 9am
+  RUN_MINUTE: 0,
+
+  // Client email recipients (as on the last Crocs email). Edit here when Maersk asks for changes.
+  EMAIL_TO: [
+    'muhammad.bin.mazlan@lns.maersk.com',
+    'brandon.chew@lns.maersk.com',
+    'wencheinsam@lns.maersk.com'
+  ].join(','),
+  EMAIL_CC: [
+    'sg-commercial-accmgmt@ninjavan.co',
+    'karmila.salleh@ninjavan.co',
+    'selly.nisa@ninjavan.co'
+  ].join(','),
+  SEND_EMAIL_DIRECTLY: true,          // false = create a Gmail draft for you to check and send
+  GREETING: 'Hi Maersk Crocs team,',
+
+  // SLA in calendar days from pickup. Crocs is 1 day (ignore the "3 Days" delivery type in raw data).
+  SLA_DAYS: 1,
+
+  // Last-scan hub codes -> names shown to the client
+  HUB_NAMES: { PDS: 'Pandan', YSN: 'Yishun' },
+
+  // Singapore public holidays come from Google's "Holidays in Singapore" calendar.
+  SG_HOLIDAY_CALENDAR_ID: 'en.singapore#holiday@group.v.calendar.google.com',
+  // Add any extra non-working days here as 'yyyy-MM-dd' (e.g. company off days).
+  EXTRA_NON_WORKING_DAYS: [],
+
+  BRAND_RED: '#C8102E'
+};
+
+// ─────────────────────────────── Entry points ───────────────────────────────
+
+/** Run by the daily trigger. Skips weekends and Singapore public holidays. */
+function dailyRun() {
+  var now = new Date();
+  if (!isSgWorkingDay_(now)) {
+    Logger.log('Not a Singapore working day, skipping: ' + fmt_(now, 'EEE d MMM yyyy'));
+    return;
+  }
+  runReport();
+}
+
+/** Builds the report right now, whatever the day, and SENDS it to the client. Use for a re-run. */
+function runReport() {
+  runReport_(false);
+}
+
+/**
+ * TEST: does everything the 8am run does (Redash, sheet, email, alert), but the email goes
+ * only to you, with "[TEST]" in the subject, and the test sheet is moved to the bin afterwards.
+ * Nobody at Maersk receives anything.
+ */
+function testSendToMe() {
+  runReport_(true);
+  checkSchedule();
+}
+
+/** Logs whether tomorrow is a working day and whether the 8am trigger is set up. */
+function checkSchedule() {
+  var tomorrow = new Date(Date.now() + 864e5);
+  var holiday = getSgPublicHolidayName_(tomorrow);
+  var triggers = ScriptApp.getProjectTriggers().filter(function (t) { return t.getHandlerFunction() === 'dailyRun'; });
+  Logger.log('Tomorrow (' + fmt_(tomorrow, 'EEE d MMM yyyy') + '): ' +
+    (isSgWorkingDay_(tomorrow) ? 'working day – the report WILL be sent around ' + CONFIG.RUN_HOUR + 'am.'
+      : 'NOT a working day' + (holiday ? ' (' + holiday + ')' : '') + ' – nothing will be sent.'));
+  Logger.log(triggers.length ? 'Daily trigger: set up.' : 'Daily trigger: MISSING – run setupDailyTrigger.');
+}
+
+function runReport_(testOnly) {
+  var asAt = new Date();
+  try {
+    var data = pullFromRedash_();
+    var report = buildReport_(data, asAt);
+    var files = writeWorkbook_(report, asAt);
+    var draft = createDraft_(report, asAt, files.xlsxBlob, testOnly);
+    if (testOnly) DriveApp.getFileById(files.sheetId).setTrashed(true);
+    notifyChat_((testOnly ? '[TEST – sent only to you] ' : '') + successMessage_(report, asAt, files, draft));
+  } catch (e) {
+    notifyChat_('❌ ' + CONFIG.ACCOUNT + ' open parcel report failed (' + fmt_(asAt, 'd MMM yyyy, h:mm a') + '): ' +
+      e.message + '\nRun runReport() in Apps Script to retry.');
+    throw e;
+  }
+}
+
+/** Creates the daily trigger. Run once. */
+function setupDailyTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'dailyRun') ScriptApp.deleteTrigger(t);
+  });
+  // Google runs daily triggers within about 15 minutes of the set time, so this starts around 8:00-8:15.
+  ScriptApp.newTrigger('dailyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR).nearMinute(CONFIG.RUN_MINUTE)
+    .inTimezone(CONFIG.TIME_ZONE).create();
+  Logger.log('Daily trigger set for about ' + CONFIG.RUN_HOUR + ':' + ('0' + CONFIG.RUN_MINUTE).slice(-2) + ' ' + CONFIG.TIME_ZONE);
+}
+
+/** Sends a test message to Google Chat so you can check the webhook. */
+function testChatAlert() {
+  notifyChat_('👋 Test from the ' + CONFIG.ACCOUNT + ' open parcel report script.');
+}
+
+// ─────────────────────────────── Working days ───────────────────────────────
+
+function isSgWorkingDay_(date) {
+  var dow = Number(fmt_(date, 'u')); // 1 = Mon … 7 = Sun
+  if (dow > 5) return false;
+  var key = fmt_(date, 'yyyy-MM-dd');
+  if (CONFIG.EXTRA_NON_WORKING_DAYS.indexOf(key) >= 0) return false;
+  return getSgPublicHolidayName_(date) === null;
+}
+
+/** Returns the holiday name if the date is a Singapore public holiday, otherwise null. */
+function getSgPublicHolidayName_(date) {
+  var cal = CalendarApp.getCalendarById(CONFIG.SG_HOLIDAY_CALENDAR_ID);
+  if (!cal) cal = CalendarApp.subscribeToCalendar(CONFIG.SG_HOLIDAY_CALENDAR_ID, { hidden: true });
+  var events = cal.getEventsForDay(date);
+  for (var i = 0; i < events.length; i++) {
+    var desc = (events[i].getDescription() || '').toLowerCase();
+    // Google marks observances (e.g. Christmas Eve) separately; only public holidays count.
+    if (desc.indexOf('observance') === -1) return events[i].getTitle();
+  }
+  return null;
+}
+
+// ─────────────────────────────── Redash ───────────────────────────────
+
+function pullFromRedash_() {
+  return redashRunSavedQuery_(CONFIG.REDASH_QUERY_ID, { 'Global Shipper ID': CONFIG.SHIPPER_ID })
+    .filter(function (r) { return String(r.global_shipper_id) === CONFIG.SHIPPER_ID; });
+}
+
+function redashKey_() {
+  var key = PropertiesService.getScriptProperties().getProperty('REDASH_API_KEY');
+  if (!key) throw new Error('Script property REDASH_API_KEY is not set (see README).');
+  return key;
+}
+
+function redashFetch_(method, path, body) {
+  var opts = {
+    method: method,
+    headers: { Authorization: 'Key ' + redashKey_() },
+    muteHttpExceptions: true
+  };
+  if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
+  var res = UrlFetchApp.fetch(CONFIG.REDASH_BASE_URL + path, opts);
+  if (res.getResponseCode() >= 300) {
+    throw new Error('Redash ' + method + ' ' + path + ' returned ' + res.getResponseCode() + ': ' +
+      res.getContentText().slice(0, 300));
+  }
+  return JSON.parse(res.getContentText());
+}
+
+function redashRunSavedQuery_(queryId, params) {
+  var res = redashFetch_('post', '/api/queries/' + queryId + '/results', { parameters: params, max_age: 0 });
+  return redashResultRows_(res);
+}
+
+/** Waits for a Redash job (up to ~5 minutes) and returns the rows. */
+function redashResultRows_(res) {
+  if (res.query_result) return res.query_result.data.rows;
+  var jobId = res.job.id;
+  for (var i = 0; i < 100; i++) {
+    var job = redashFetch_('get', '/api/jobs/' + jobId).job;
+    if (job.status === 3) return redashFetch_('get', '/api/query_results/' + job.query_result_id).query_result.data.rows;
+    if (job.status === 4 || job.status === 5) throw new Error('Redash query failed: ' + job.error);
+    Utilities.sleep(3000);
+  }
+  throw new Error('Redash query took longer than 5 minutes.');
+}
+
+// ─────────────────────────────── Report logic ───────────────────────────────
+
+var STATUS_MAP = {
+  'En-route to Sorting Hub': 'In transit to sorting hub',
+  'Arrived at Sorting Hub': 'At sorting hub',
+  'On Vehicle for Delivery': 'Out for delivery',
+  'On Hold': 'On hold',
+  'Pending Reschedule': 'Delivery rescheduled',
+  'Pending Pickup': 'Awaiting pickup'
+};
+var OK_REMARKS = ['On track', 'Delivery attempt in progress', 'Scheduled for delivery today'];
+
+/** Query 3182 can return the same parcel more than once (one row per ticket detail). Keep one row each. */
+function dedupe_(rows) {
+  var seen = {};
+  return rows.filter(function (r) {
+    if (seen[r.tracking_id]) return false;
+    seen[r.tracking_id] = true;
+    return true;
+  });
+}
+
+/** 1139 -> "1,139" */
+function num_(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+function parseDay_(s) {
+  if (!s) return null;
+  var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+function addDays_(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function dayDiff_(a, b) { return Math.round((Date.UTC(a.getFullYear(), a.getMonth(), a.getDate()) - Date.UTC(b.getFullYear(), b.getMonth(), b.getDate())) / 864e5); }
+
+/**
+ * Turns the raw Redash rows into one row per open parcel with client-friendly status and remarks,
+ * plus the SLA status and at-risk flag used in the email. Pure function (no Google services).
+ */
+function buildReport_(raw, asAt) {
+  var today = new Date(asAt.getFullYear(), asAt.getMonth(), asAt.getDate());
+  var parcels = dedupe_(raw).map(function (r) {
+    var ticket = String(r.ticket_type || '').toUpperCase();
+    var fail = r.last_forward_delivery_attempt_failure_reason || '';
+    var p = {
+      trackingId: r.tracking_id,
+      service: /RETURN/i.test(r.service_type || '') ? 'SG Return' : 'SG Delivery',
+      pickup: parseDay_(r.first_scan_date) || today,
+      status: STATUS_MAP[r.granular_status] || r.granular_status,
+      slaDays: CONFIG.SLA_DAYS,
+      hub: CONFIG.HUB_NAMES[r.last_scan_station] || r.last_scan_station || '',
+      rts: Number(r.rts_flag) === 1,
+      failReason: fail,
+      missing: ticket === 'MISSING' || /missing/i.test(fail),
+      damaged: ticket === 'DAMAGED',
+      addressTicket: /ADDRESS/i.test(r.ticket_subtype || '')
+    };
+    finishParcel_(p, today);
+    return p;
+  });
+  parcels.sort(function (a, b) {
+    return (a.pickup - b.pickup) || (a.trackingId < b.trackingId ? -1 : 1);
+  });
+  return { parcels: parcels, today: today };
+}
+
+function finishParcel_(p, today) {
+  p.slaDue = addDays_(p.pickup, p.slaDays);
+  p.daysToDue = dayDiff_(p.slaDue, today);
+  p.slaStatus = p.daysToDue < 0 ? 'Past SLA' : (p.daysToDue === 0 ? 'Due today' : 'Within SLA');
+  p.addressIssue = p.addressTicket || (/address/i.test(p.failReason) && !/coverage/i.test(p.failReason));
+
+  // Client-facing remark: never mention PETS, 3PL, status codes or scan types.
+  if (p.rts) p.remarks = 'Being returned to your warehouse';
+  else if (p.damaged) p.remarks = 'Damaged, under review';
+  else if (p.missing) p.remarks = 'Being traced at our hub';
+  else if (p.addressIssue) p.remarks = 'Address issue, please review';
+  else if (p.status === 'On hold') p.remarks = 'On hold at our hub, under review';
+  else if (p.status === 'Out for delivery') p.remarks = 'Delivery attempt in progress';
+  else if (p.status === 'Delivery rescheduled' || p.failReason) p.remarks = 'Delivery rescheduled, prioritised';
+  else if (p.status === 'At sorting hub' && p.slaStatus === 'Past SLA') p.remarks = 'Delayed by backlog, prioritised for delivery';
+  else if (p.status === 'At sorting hub' && p.slaStatus === 'Due today') p.remarks = 'Scheduled for delivery today';
+  else p.remarks = 'On track';
+
+  // Same rule as the "Breach Risk" column formula.
+  var d = p.daysToDue, s = p.status;
+  p.atRisk = p.slaStatus !== 'Past SLA' && (
+    (d === 0 && s !== 'Out for delivery') ||
+    (d <= 1 && ['In transit to sorting hub', 'On hold', 'Awaiting pickup'].indexOf(s) >= 0) ||
+    OK_REMARKS.indexOf(p.remarks) === -1);
+}
+
+// ─────────────────────────────── Workbook ───────────────────────────────
+
+// Open Parcels columns: A Tracking ID, B Service, C Pickup Date, D Current Status, E Remarks,
+// F SLA (Days), G SLA Due Date, H Last Scanned Hub, I SLA Status, J Breach Risk
+var BREACH_FORMULA =
+  '=IF(I{r}="Past SLA","",IF(OR(AND(G{r}-INT(AsAt)=0,D{r}<>"Out for delivery"),' +
+  'AND(G{r}-INT(AsAt)<=1,OR(D{r}="In transit to sorting hub",D{r}="On hold",D{r}="Awaiting pickup")),' +
+  'AND(E{r}<>"On track",E{r}<>"Delivery attempt in progress",E{r}<>"Scheduled for delivery today")),"At risk",""))';
+var DAYS_FORMAT = '"In "0" day(s)";0" day(s) overdue";"Due today"';
+
+function writeWorkbook_(report, asAt) {
+  var name = CONFIG.ACCOUNT + ' Open Parcels ' + fmt_(asAt, 'd MMM yyyy');
+  var ss = SpreadsheetApp.create(name);
+  ss.setSpreadsheetTimeZone(CONFIG.TIME_ZONE);
+  var summary = ss.getSheets()[0].setName('Summary');
+  var list = ss.insertSheet('Open Parcels');
+
+  writeOpenParcels_(list, report.parcels);
+  var layout = writeSummary_(ss, summary, report, asAt);
+  ss.setActiveSheet(summary);
+  SpreadsheetApp.flush();
+
+  // Widen every column to fit its longest value, so nothing shows as ##### or gets cut off.
+  fitColumns_(list, 1, list.getLastRow(), [], [20, 15, 14, 28, 42, 11, 14, 14, 13, 13]);
+  fitColumns_(summary, 4, layout.lastTableRow, layout.titleRows, [2, 18, 18, 16, 16, 16, 22, 44]);
+  SpreadsheetApp.flush();
+
+  var folder = targetFolder_(asAt);
+  var sheetFile = DriveApp.getFileById(ss.getId());
+  sheetFile.moveTo(folder);
+
+  var xlsxBlob = UrlFetchApp.fetch(
+    'https://docs.google.com/spreadsheets/d/' + ss.getId() + '/export?format=xlsx',
+    { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } }
+  ).getBlob().setName(name + '.xlsx');
+
+  // Only the Google Sheet is kept in Drive. The .xlsx exists only as the email attachment.
+  return { name: name, sheetId: ss.getId(), sheetUrl: ss.getUrl(), xlsxBlob: xlsxBlob, folderUrl: folder.getUrl() };
+}
+
+function targetFolder_(asAt) {
+  var root = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  if (!CONFIG.DAY_SUBFOLDER_FORMAT) return root;
+  var sub = fmt_(asAt, CONFIG.DAY_SUBFOLDER_FORMAT);
+  var it = root.getFoldersByName(sub);
+  return it.hasNext() ? it.next() : root.createFolder(sub);
+}
+
+function styleHeader_(range) {
+  range.setBackground(CONFIG.BRAND_RED).setFontColor('#FFFFFF').setFontWeight('bold')
+    .setHorizontalAlignment('center').setVerticalAlignment('middle').setWrap(true)
+    .setBorder(true, true, true, true, true, true, '#BFBFBF', SpreadsheetApp.BorderStyle.SOLID);
+}
+function styleBody_(range) {
+  range.setFontSize(10).setBorder(true, true, true, true, true, true, '#BFBFBF', SpreadsheetApp.BorderStyle.SOLID);
+}
+
+function writeOpenParcels_(sh, parcels) {
+  var headers = ['Tracking ID', 'Service', 'Pickup Date', 'Current Status', 'Remarks',
+    'SLA (Days)', 'SLA Due Date', 'Last Scanned Hub', 'SLA Status', 'Breach Risk'];
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  styleHeader_(sh.getRange(1, 1, 1, headers.length));
+  sh.setFrozenRows(1);
+
+  if (!parcels.length) { sh.getRange(2, 1).setValue('No open parcels'); return; }
+  var rows = parcels.map(function (p, i) {
+    var r = i + 2;
+    return [p.trackingId, p.service, p.pickup, p.status, p.remarks, p.slaDays,
+      '=C' + r + '+F' + r, p.hub,
+      '=IF(G' + r + '<INT(AsAt),"Past SLA",IF(G' + r + '=INT(AsAt),"Due today","Within SLA"))',
+      BREACH_FORMULA.replace(/\{r\}/g, r)];
+  });
+  var n = rows.length;
+  sh.getRange(2, 1, n, headers.length).setValues(rows);
+  styleBody_(sh.getRange(2, 1, n, headers.length));
+  sh.getRange(2, 3, n, 1).setNumberFormat('dd mmm yyyy');
+  sh.getRange(2, 7, n, 1).setNumberFormat('dd mmm yyyy');
+  sh.getRange(1, 1, n + 1, headers.length).createFilter();
+
+  var all = sh.getRange(2, 1, n, headers.length);
+  sh.setConditionalFormatRules([
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=$I2="Past SLA"')
+      .setBackground('#FDE2E4').setRanges([all]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied('=$J2="At risk"')
+      .setBackground('#FFF4D6').setRanges([all]).build()
+  ]);
+}
+
+function writeSummary_(ss, sh, report, asAt) {
+  var P = report.parcels;
+  sh.setHiddenGridlines(true);
+  sh.getRange('A:H').setFontSize(10);
+
+  sh.getRange('B2').setValue(CONFIG.ACCOUNT + ' x Ninja Van: Open Parcel Status').setFontSize(14).setFontWeight('bold').setFontColor(CONFIG.BRAND_RED);
+  sh.getRange('B4').setValue('Status as at').setFontWeight('bold');
+  sh.getRange('C4').setValue(asAt).setNumberFormat('dd mmm yyyy, h:mm AM/PM').setHorizontalAlignment('left');
+  ss.setNamedRange('AsAt', sh.getRange('C4'));
+
+  var OP = "'Open Parcels'!";
+  var row = 7;
+  var titleRows = [row];
+
+  // 1. Open parcels by service
+  sh.getRange(row, 2).setValue('1. Open parcels by service').setFontSize(11).setFontWeight('bold');
+  row++;
+  var h1 = ['Service', 'SLA', 'Open Parcels', 'Within SLA', 'Due Today', 'Past SLA', 'At Risk'];
+  sh.getRange(row, 2, 1, 7).setValues([h1]); styleHeader_(sh.getRange(row, 2, 1, 7));
+  var services = [
+    ['SG Delivery', CONFIG.SLA_DAYS + ' day' + (CONFIG.SLA_DAYS === 1 ? '' : 's'), '"SG Delivery"'],
+    ['SG Return', CONFIG.SLA_DAYS + ' day' + (CONFIG.SLA_DAYS === 1 ? '' : 's'), '"SG Return"']
+  ];
+  var first = row + 1;
+  services.forEach(function (s) {
+    row++;
+    var base = 'COUNTIFS(' + OP + '$B:$B,' + s[2];
+    sh.getRange(row, 2, 1, 7).setValues([[s[0], s[1], '=' + base + ')',
+      '=' + base + ',' + OP + '$I:$I,"Within SLA")', '=' + base + ',' + OP + '$I:$I,"Due today")',
+      '=' + base + ',' + OP + '$I:$I,"Past SLA")', '=' + base + ',' + OP + '$J:$J,"At risk")']]);
+  });
+  styleBody_(sh.getRange(first, 2, services.length, 7));
+  row++;
+  totalRow_(sh, row, 2, 7, first, row - 1, 1);
+
+  // 2. Open parcels by SLA due date
+  row += 2;
+  titleRows.push(row);
+  sh.getRange(row, 2).setValue('2. Open parcels by SLA due date').setFontSize(11).setFontWeight('bold');
+  row++;
+  var stCols = ['In transit to sorting hub', 'At sorting hub', 'Out for delivery', 'On hold', 'Delivery rescheduled'];
+  sh.getRange(row, 2, 1, 7).setValues([['SLA Due Date', 'In Transit to Hub', 'At Our Hub', 'Out for Delivery', 'On Hold', 'Rescheduled', 'Total']]);
+  styleHeader_(sh.getRange(row, 2, 1, 7));
+  var dueDates = uniqueDates_(P.map(function (p) { return p.slaDue; }));
+  var dFirst = row + 1;
+  dueDates.forEach(function (d) {
+    row++;
+    var b = '$B' + row;
+    var vals = [d];
+    stCols.forEach(function (st) { vals.push('=COUNTIFS(' + OP + '$D:$D,"' + st + '",' + OP + '$G:$G,' + b + ')'); });
+    vals.push('=COUNTIFS(' + OP + '$G:$G,' + b + ')');
+    sh.getRange(row, 2, 1, 7).setValues([vals]);
+  });
+  if (dueDates.length) {
+    var dRange = sh.getRange(dFirst, 2, dueDates.length, 7);
+    styleBody_(dRange);
+    sh.getRange(dFirst, 2, dueDates.length, 1).setNumberFormat('ddd dd mmm yyyy');
+    sh.setConditionalFormatRules([SpreadsheetApp.newConditionalFormatRule()
+      .whenFormulaSatisfied('=INT($B' + dFirst + ')=INT($C$4)').setBackground('#FFE699').setBold(true)
+      .setRanges([dRange]).build()]);
+  }
+  row++;
+  totalRow_(sh, row, 2, 7, dFirst, row - 1, 0);
+
+  // 3. Parcels past SLA
+  row += 2;
+  var past = P.filter(function (p) { return p.slaStatus === 'Past SLA'; });
+  titleRows.push(row);
+  row = parcelTable_(sh, row, '3. Parcels past SLA',
+    ['Tracking ID', 'Pickup Date', 'SLA Due Date', 'Days to SLA Due', 'Last Scanned Hub', 'Current Status', 'Remarks'],
+    past.map(function (p) { return [p.trackingId, p.pickup, p.slaDue, null, p.hub, p.status, p.remarks]; }), 3);
+
+  // 4. Parcels at risk
+  row += 2;
+  var risk = P.filter(function (p) { return p.atRisk; })
+    .sort(function (a, b) { return (a.slaDue - b.slaDue) || (a.trackingId < b.trackingId ? -1 : 1); });
+  titleRows.push(row);
+  row = parcelTable_(sh, row, '4. Parcels at risk of breaching SLA',
+    ['Tracking ID', 'Service', 'SLA Due Date', 'Days to SLA Due', 'Last Scanned Hub', 'Current Status', 'Remarks'],
+    risk.map(function (p) {
+      return [p.trackingId, p.service, p.slaDue, null, p.hub, p.status, p.remarks];
+    }), 4);
+
+  var lastTableRow = row;
+
+  // Notes
+  row += 2;
+  sh.getRange(row, 2).setValue('Notes').setFontWeight('bold');
+  var notes = [
+    'SLA is counted in calendar days from pickup: ' + CONFIG.SLA_DAYS + ' day' + (CONFIG.SLA_DAYS === 1 ? '' : 's') + '.',
+    'At risk: due today and not yet out for delivery, due tomorrow and not yet at our hub or on hold, ' +
+      'or any parcel with a delivery issue.',
+    'Highlighted row in section 2: parcels due today.'
+  ];
+  notes.forEach(function (t, i) { sh.getRange(row + 1 + i, 2).setValue(t).setFontSize(9).setFontColor('#555555'); });
+  return { titleRows: titleRows, lastTableRow: lastTableRow };
+}
+
+/** Grey "Total" row. The first `blanks` columns after the label stay empty (e.g. the SLA column). */
+function totalRow_(sh, row, col, width, firstData, lastData, blanks) {
+  var vals = ['Total'];
+  for (var c = 1; c < width; c++) {
+    var letter = String.fromCharCode(64 + col + c);
+    if (c <= blanks) vals.push('');
+    else vals.push(lastData >= firstData ? '=SUM(' + letter + firstData + ':' + letter + lastData + ')' : 0);
+  }
+  var rg = sh.getRange(row, col, 1, width);
+  rg.setValues([vals]);
+  styleBody_(rg);
+  rg.setBackground('#F2F2F2').setFontWeight('bold');
+}
+
+/** Writes a titled list table (columns B–H). Column E (Days to SLA Due) gets a live formula; date columns run from firstDateCol to D. */
+function parcelTable_(sh, row, title, headers, rows, firstDateCol) {
+  sh.getRange(row, 2).setValue(title).setFontSize(11).setFontWeight('bold');
+  row++;
+  sh.getRange(row, 2, 1, 7).setValues([headers]); styleHeader_(sh.getRange(row, 2, 1, 7));
+  if (!rows.length) {
+    row++;
+    sh.getRange(row, 2).setValue('None');
+    styleBody_(sh.getRange(row, 2, 1, 7));
+    return row;
+  }
+  var start = row + 1;
+  rows.forEach(function (r, i) { r[3] = '=D' + (start + i) + '-INT(AsAt)'; });
+  sh.getRange(start, 2, rows.length, 7).setValues(rows);
+  styleBody_(sh.getRange(start, 2, rows.length, 7));
+  for (var c = firstDateCol; c <= 4; c++) sh.getRange(start, c, rows.length, 1).setNumberFormat('dd mmm yyyy');
+  sh.getRange(start, 5, rows.length, 1).setNumberFormat(DAYS_FORMAT).setHorizontalAlignment('center');
+  return start + rows.length - 1;
+}
+
+/**
+ * Sets each column wide enough for the longest value shown in rows firstRow..lastRow
+ * (skipping skipRows, e.g. section titles that may run across columns).
+ * minChars gives a minimum width per column, in characters.
+ */
+function fitColumns_(sh, firstRow, lastRow, skipRows, minChars) {
+  var lastCol = Math.max(sh.getLastColumn(), minChars.length);
+  if (lastRow < firstRow) lastRow = firstRow;
+  var shown = sh.getRange(firstRow, 1, lastRow - firstRow + 1, lastCol).getDisplayValues();
+  for (var c = 0; c < lastCol; c++) {
+    var longest = minChars[c] || 0;
+    for (var r = 0; r < shown.length; r++) {
+      if (skipRows.indexOf(firstRow + r) >= 0) continue;
+      longest = Math.max(longest, String(shown[r][c]).length);
+    }
+    // ~8px per character at 10pt plus padding; bold headers and Excel's own rounding are covered by the padding.
+    var px = longest <= 2 ? 16 : Math.min(longest, 70) * 8 + 24;
+    sh.setColumnWidth(c + 1, px);
+  }
+}
+
+function uniqueDates_(dates) {
+  var seen = {}, out = [];
+  dates.forEach(function (d) { var k = d.getTime(); if (!seen[k]) { seen[k] = true; out.push(d); } });
+  return out.sort(function (a, b) { return a - b; });
+}
+
+// ─────────────────────────────── Email ───────────────────────────────
+
+function emailTime_(asAt) {
+  var t = fmt_(asAt, 'h:mma').toLowerCase();
+  return t.replace(':00', '');
+}
+
+function createDraft_(report, asAt, xlsxBlob, testOnly) {
+  var subject = CONFIG.ACCOUNT + ' Open Parcel Update as at ' + fmt_(asAt, 'd MMM yyyy');
+  var html = buildEmailHtml_(report, asAt);
+  var options = { cc: CONFIG.EMAIL_CC, htmlBody: html, attachments: [xlsxBlob] };
+  if (testOnly) {
+    // Test: only to you, no CC.
+    subject = '[TEST] ' + subject;
+    GmailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, htmlToText_(html),
+      { htmlBody: html, attachments: [xlsxBlob] });
+    return { sent: true, subject: subject };
+  }
+  if (CONFIG.SEND_EMAIL_DIRECTLY) {
+    GmailApp.sendEmail(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
+    return { sent: true, subject: subject };
+  }
+  GmailApp.createDraft(CONFIG.EMAIL_TO, subject, htmlToText_(html), options);
+  return { sent: false, subject: subject };
+}
+
+function plural_(n, one, many) { return n === 1 ? one : many; }
+function isAre_(n) { return n === 1 ? 'is' : 'are'; }
+function shortDate_(d) { return fmt_(d, 'd MMM'); }
+
+function joinList_(items) {
+  if (items.length <= 1) return items.join('');
+  return items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1];
+}
+
+/** "13 are out for delivery, 9 are at our hub and prioritised for delivery, and 1 is in transit to our hub" */
+function statusBreakdown_(list, pastSla) {
+  var phrases = {
+    'Out for delivery': 'out for delivery',
+    'At sorting hub': pastSla ? 'at our hub and prioritised for delivery' : 'at our hub',
+    'In transit to sorting hub': 'in transit to our hub',
+    'On hold': 'on hold at our hub',
+    'Awaiting pickup': 'awaiting pickup',
+    'Delivery rescheduled': 'rescheduled for delivery'
+  };
+  var order = Object.keys(phrases), counts = {};
+  list.forEach(function (p) { counts[p.status] = (counts[p.status] || 0) + 1; });
+  var parts = order.filter(function (s) { return counts[s]; })
+    .map(function (s) { return counts[s] + ' ' + isAre_(counts[s]) + ' ' + phrases[s]; });
+  Object.keys(counts).forEach(function (s) { if (order.indexOf(s) < 0) parts.push(counts[s] + ' ' + isAre_(counts[s]) + ' ' + s.toLowerCase()); });
+  if (parts.length > 2) return parts.slice(0, -1).join(', ') + ', and ' + parts[parts.length - 1];
+  return joinList_(parts);
+}
+
+/** "82 are past SLA: 4 from 18 Nov, 6 from 19 Nov and 32 from 23 Nov." */
+function byPickup_(list) {
+  var counts = {}, dates = {};
+  list.forEach(function (p) { var k = p.pickup.getTime(); counts[k] = (counts[k] || 0) + 1; dates[k] = p.pickup; });
+  return joinList_(Object.keys(counts).sort(function (a, b) { return a - b; })
+    .map(function (k) { return counts[k] + ' from ' + shortDate_(dates[k]); }));
+}
+
+function idList_(list) { return joinList_(list.map(function (p) { return p.trackingId; })); }
+
+function buildEmailHtml_(report, asAt) {
+  var P = report.parcels;
+  var past = P.filter(function (p) { return p.slaStatus === 'Past SLA'; });
+  var due = P.filter(function (p) { return p.slaStatus === 'Due today'; });
+
+  var summary = [];
+  summary.push(num_(P.length) + ' ' + plural_(P.length, 'parcel is', 'parcels are') + ' open. ' +
+    (past.length ? num_(past.length) + ' ' + isAre_(past.length) + ' past SLA: ' + byPickup_(past) + '.' : 'None are past SLA.'));
+  if (past.length) summary.push('Of the ' + num_(past.length) + ' past SLA, ' + statusBreakdown_(past, true) + '.');
+  if (due.length) summary.push('Of the ' + num_(due.length) + ' due today, ' + statusBreakdown_(due, false) + '.');
+  var addr = P.filter(function (p) { return p.addressIssue; }).length;
+  if (addr) summary.push(addr + ' ' + plural_(addr, 'has an address issue', 'have address issues') +
+    '. Please review them in the attached file.');
+
+  var missing = P.filter(function (p) { return p.missing && !p.damaged && !p.rts; });
+  var damaged = P.filter(function (p) { return p.damaged && !p.rts; });
+  var lost = [];
+  if (missing.length) lost.push(idList_(missing) + ' ' + isAre_(missing.length) + ' being traced at our hub.');
+  if (damaged.length) lost.push(idList_(damaged) + ' ' + plural_(damaged.length, 'was', 'were') + ' damaged and ' +
+    isAre_(damaged.length) + ' under review.');
+
+  var rts = P.filter(function (p) { return p.rts; });
+
+  var li = function (items) {
+    return '<ul>' + items.map(function (t) { return '<li>' + escapeHtml_(t) + '</li>'; }).join('') + '</ul>';
+  };
+  var hl = function (t) { return '<p><b>' + t + '</b></p>'; };
+
+  return '<div style="font-family:Arial,sans-serif;font-size:13px">' +
+    '<p>' + escapeHtml_(CONFIG.GREETING) + '</p>' +
+    '<p>Please find attached the latest status of open ' + CONFIG.ACCOUNT + ' parcels as at ' + emailTime_(asAt) + ' today.</p>' +
+    hl('Summary') + li(summary) +
+    (lost.length ? hl('Lost and damaged') + li(lost) : '') +
+    (rts.length ? hl('Returns') + li([idList_(rts) + ' ' + isAre_(rts.length) + ' being returned to your warehouse.']) : '') +
+    '<p>The full list with each parcel\'s status is in the attached file.</p>' +
+    '<p>Thank you.</p>' +
+    '<p>Regards,<br>Ninja Van</p></div>';
+}
+
+function escapeHtml_(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function htmlToText_(html) {
+  return html.replace(/<br>/g, '\n').replace(/<li>/g, '\n• ').replace(/<\/(p|ul)>/g, '\n\n').replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// ─────────────────────────────── Google Chat ───────────────────────────────
+
+function successMessage_(report, asAt, files, draft) {
+  var P = report.parcels;
+  var count = function (f) { return P.filter(f).length; };
+  return '✅ *' + CONFIG.ACCOUNT + ' open parcel report is ready* (as at ' + fmt_(asAt, 'd MMM yyyy, h:mm a') + ')\n' +
+    '• Open: ' + P.length + '\n' +
+    '• Past SLA: ' + count(function (p) { return p.slaStatus === 'Past SLA'; }) + '\n' +
+    '• Due today: ' + count(function (p) { return p.slaStatus === 'Due today'; }) + '\n' +
+    '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
+    (draft.sent ? 'Email sent: "' + draft.subject + '"\n'
+                : 'Draft in Gmail: "' + draft.subject + '" – please check and send.\n') +
+    'Sheet: ' + files.sheetUrl + '\n' +
+    'Folder: ' + files.folderUrl;
+}
+
+/** Sends the alert to Google Chat. With no GCHAT_WEBHOOK_URL set, emails it to you instead. */
+function notifyChat_(text) {
+  var url = PropertiesService.getScriptProperties().getProperty('GCHAT_WEBHOOK_URL');
+  if (url) {
+    var res = UrlFetchApp.fetch(url, {
+      method: 'post', contentType: 'application/json; charset=UTF-8',
+      payload: JSON.stringify({ text: text }), muteHttpExceptions: true
+    });
+    if (res.getResponseCode() < 300) return;
+    Logger.log('Google Chat alert failed (' + res.getResponseCode() + '), emailing instead.');
+  }
+  var me = Session.getEffectiveUser().getEmail();
+  var subject = text.split('\n')[0].replace(/\*/g, '');
+  MailApp.sendEmail(me, subject, text.replace(/\*/g, ''));
+}
+
+// ─────────────────────────────── Helpers ───────────────────────────────
+
+function fmt_(d, pattern) { return Utilities.formatDate(d, CONFIG.TIME_ZONE, pattern); }

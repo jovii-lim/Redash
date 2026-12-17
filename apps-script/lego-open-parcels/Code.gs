@@ -233,6 +233,19 @@ function myRegion_(postcode) {
   return 'West Malaysia';
 }
 
+/** Query 3182 can return the same parcel more than once (one row per ticket detail). Keep one row each. */
+function dedupe_(rows) {
+  var seen = {};
+  return rows.filter(function (r) {
+    if (seen[r.tracking_id]) return false;
+    seen[r.tracking_id] = true;
+    return true;
+  });
+}
+
+/** 1139 -> "1,139" */
+function num_(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
 function parseDay_(s) {
   if (!s) return null;
   var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -251,7 +264,7 @@ function buildReport_(sgRaw, myRaw, asAt) {
   myRaw.forEach(function (r) { myIds[r.tracking_id] = true; });
   var parcels = [];
 
-  sgRaw.forEach(function (r) {
+  dedupe_(sgRaw).forEach(function (r) {
     if (myIds[r.tracking_id]) return; // Malaysia parcel still in SG – handled below
     var service = /RETURN/i.test(r.service_type || '') ? 'SG Return' : 'SG Delivery';
     var pickup = parseDay_(r.first_scan_date) || today;
@@ -656,7 +669,7 @@ function buildEmailHtml_(report, asAt) {
   var due = P.filter(function (p) { return p.slaStatus === 'Due today'; });
 
   var summary = [];
-  summary.push(P.length + ' ' + plural_(P.length, 'parcel is', 'parcels are') + ' open (' +
+  summary.push(num_(P.length) + ' ' + plural_(P.length, 'parcel is', 'parcels are') + ' open (' +
     sg + ' SG, ' + west + ' West Malaysia and ' + east + ' East Malaysia).');
 
   // Malaysia parcels on their way, grouped by latest pickup
