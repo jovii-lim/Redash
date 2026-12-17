@@ -113,7 +113,7 @@ function runReport_(testOnly) {
     var report = buildReport_(data.sg, data.my, asAt);
     var files = writeWorkbook_(report, asAt);
     var draft = createDraft_(report, asAt, files.xlsxBlob, testOnly);
-    if (testOnly) DriveApp.getFileById(files.sheetId).setTrashed(true);
+    if (testOnly) { DriveApp.getFileById(files.sheetId).setTrashed(true); files.sheetUrl = null; }
     notifyChat_((testOnly ? '[TEST – sent only to you] ' : '') + successMessage_(report, asAt, files, draft));
   } catch (e) {
     notifyChat_('❌ LEGO open parcel report failed (' + fmt_(asAt, 'd MMM yyyy, h:mm a') + '): ' +
@@ -720,7 +720,7 @@ function successMessage_(report, asAt, files, draft) {
     '• At risk: ' + count(function (p) { return p.atRisk; }) + '\n' +
     (draft.sent ? 'Email sent: "' + draft.subject + '"\n'
                 : 'Draft in Gmail: "' + draft.subject + '" – please check and send.\n') +
-    'Sheet: ' + files.sheetUrl + '\n' +
+    (files.sheetUrl ? 'Sheet: ' + files.sheetUrl : 'Sheet: test copy moved to the bin (the real 8am run keeps it)') + '\n' +
     'Folder: ' + files.folderUrl;
 }
 
