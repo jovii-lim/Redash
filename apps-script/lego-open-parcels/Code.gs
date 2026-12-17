@@ -683,8 +683,8 @@ function buildEmailHtml_(report, asAt) {
   var rts = P.filter(function (p) { return p.rts; }).map(function (p) { return p.trackingId; });
   if (rts.length) summary.push(joinList_(rts) + ' ' + isAre_(rts.length) + ' being returned to your warehouse.');
   var addr = P.filter(function (p) { return p.addressIssue; }).length;
-  if (addr) summary.push(addr + ' ' + plural_(addr, 'has an address issue', 'have address issues') +
-    '. Please review them in the attached file.');
+  if (addr) summary.push(addr + ' ' + plural_(addr, 'has an address issue. Please review it', 'have address issues. Please review them') +
+    ' in the attached file.');
 
   var li = function (items) {
     return '<ul>' + items.map(function (t) { return '<li>' + escapeHtml_(t) + '</li>'; }).join('') + '</ul>';

@@ -609,8 +609,8 @@ function buildEmailHtml_(report, asAt) {
   if (past.length) summary.push('Of the ' + num_(past.length) + ' past SLA, ' + statusBreakdown_(past, true) + '.');
   if (due.length) summary.push('Of the ' + num_(due.length) + ' due today, ' + statusBreakdown_(due, false) + '.');
   var addr = P.filter(function (p) { return p.addressIssue; }).length;
-  if (addr) summary.push(addr + ' ' + plural_(addr, 'has an address issue', 'have address issues') +
-    '. Please review them in the attached file.');
+  if (addr) summary.push(addr + ' ' + plural_(addr, 'has an address issue. Please review it', 'have address issues. Please review them') +
+    ' in the attached file.');
 
   var missing = P.filter(function (p) { return p.missing && !p.damaged && !p.rts; });
   var damaged = P.filter(function (p) { return p.damaged && !p.rts; });
