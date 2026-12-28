@@ -6,11 +6,12 @@
  *      and puts the daily forecast in that month's tab
  *   2. Pulls the Maersk Crocs orders created per day (up to yesterday) from Redash and fills the month tabs
  *   3. Refreshes the Summary tab
- * It posts in Google Chat when a month's forecast is filled in, and emails you if something needs your attention.
+ * When a month's forecast is filled in, it replies to the email ("Noted with thanks") and posts in Google Chat. It also emails you if something needs your attention.
  *
  * Redash is read-only here: the script runs one SELECT and never saves or changes anything.
  *
- * One-time setup: add the script properties REDASH_API_KEY and GCHAT_WEBHOOK_URL, then run "setup" once.
+ * One-time setup: add the script properties REDASH_API_KEY and GCHAT_WEBHOOK_URL, add the
+ * "Gmail API" service (the + next to Services), then run "setup" once.
  */
 
 // ─────────────────────────────── Settings ───────────────────────────────
@@ -26,6 +27,11 @@ var CONFIG = {
   // Forecast emails: subject must contain these words, sender must be from one of these domains
   GMAIL_QUERY: 'subject:(crocs forecast) newer_than:60d',
   ALLOWED_SENDER_DOMAINS: ['maersk.com', 'ninjavan.co'],
+
+  // After a forecast is filled in, reply-all to the email with your Gmail signature
+  REPLY_TO_FORECAST: true,
+  REPLY_DOMAINS: ['maersk.com'],      // only ever reply to senders from here
+  REPLY_TEXT: 'Noted with thanks.',
 
   REDASH_BASE_URL: 'https://redash-sg.ninjavan.co',
   REDASH_DATA_SOURCE_ID: 1,           // Core (SG)
@@ -45,6 +51,7 @@ var PCT = '0.0%;[Red]-0.0%';
 
 /** Run once: checks the Redash key, sets the nightly schedule, then does a first run. */
 function setup() {
+  if (CONFIG.REPLY_TO_FORECAST) signature_();   // stops here with instructions if the Gmail API service is missing
   var last7 = fetchDailyOrders_(addDays_(today_(), -7), today_());
   var total = Object.keys(last7).reduce(function (sum, d) { return sum + last7[d].created; }, 0);
   Logger.log('Redash OK: ' + total + ' Maersk Crocs orders created in the last 7 days.');
@@ -115,7 +122,7 @@ function importForecasts_(ss) {
     if (result.values) {
       if (result.month >= CONFIG.START_MONTH) {
         var tab = monthTab_(ss, result.month);
-        filled[result.month] = { values: result.values, tab: tab };
+        filled[result.month] = { values: result.values, tab: tab, message: m };
         writeForecast_(tab, result.values);
         Logger.log('Forecast loaded for ' + result.month + ' from "' + m.getSubject() + '"');
       }
@@ -129,9 +136,16 @@ function importForecasts_(ss) {
     props.setProperty('PROCESSED_EMAILS', JSON.stringify(done.slice(-200)));
   });
 
-  // One chat message per month filled in this run, with the final figures.
+  // One reply and one chat message per month filled in this run, for the latest forecast.
   Object.keys(filled).sort().forEach(function (month) {
-    notifyChat_(forecastMessage_(month, filled[month].values, ss.getUrl() + '#gid=' + filled[month].tab.getSheetId()));
+    var f = filled[month], repliedTo = '';
+    try {
+      if (CONFIG.REPLY_TO_FORECAST) repliedTo = replyToForecast_(f.message);
+    } catch (e) {
+      problems.push('The ' + monthLabel_(month) + ' forecast is filled in, but the reply email was not sent: ' + e.message +
+        ' Please reply by hand.');
+    }
+    notifyChat_(forecastMessage_(month, f.values, ss.getUrl() + '#gid=' + f.tab.getSheetId(), repliedTo));
   });
 
   // Say so once if a month has started without a forecast.
@@ -147,42 +161,13 @@ function importForecasts_(ss) {
   return problems;
 }
 
-function forecastMessage_(month, values, link) {
-  var total = values.reduce(function (sum, v) { return sum + v; }, 0);
-  var peak = Math.max.apply(null, values);
-  return '✅ Maersk Crocs forecast for ' + monthLabel_(month) + ' is filled in.\n' +
-    'Total: ' + comma_(total) + ' parcels (about ' + comma_(Math.round(total / values.length)) + ' a day)\n' +
-    'Busiest day: ' + (values.indexOf(peak) + 1) + ' ' + monthLabel_(month).slice(0, 3) + ', ' + comma_(peak) + ' parcels\n' +
-    '<' + link + '|Open the sheet>';
-}
-
-function comma_(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
-
-/** Posts to Google Chat. If there is no webhook or the post fails, emails you the message instead. */
-function notifyChat_(text) {
-  var url = PropertiesService.getScriptProperties().getProperty('GCHAT_WEBHOOK_URL');
-  var error = 'the script property GCHAT_WEBHOOK_URL is not set';
-  if (url) {
-    try {
-      var res = UrlFetchApp.fetch(url, {
-        method: 'post', contentType: 'application/json; charset=UTF-8',
-        payload: JSON.stringify({ text: text }), muteHttpExceptions: true
-      });
-      if (res.getResponseCode() === 200) return;
-      error = 'Google Chat returned ' + res.getResponseCode();
-    } catch (e) {
-      error = 'Google Chat could not be reached';
-    }
-  }
-  Logger.log('Sent by email instead of Google Chat: ' + error);
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast filled in',
-    text + '\n\n(Sent by email because ' + error + '.)');
-}
-
 function isAllowedSender_(from) {
-  var m = /@([^\s>@]+)>?\s*$/.exec(from);
-  var domain = m ? m[1].toLowerCase() : '';
-  return CONFIG.ALLOWED_SENDER_DOMAINS.some(function (d) { return domain === d || domain.slice(-d.length - 1) === '.' + d; });
+  return domainIn_(addresses_(from).pop() || '', CONFIG.ALLOWED_SENDER_DOMAINS);
+}
+
+function domainIn_(address, domains) {
+  var domain = address.split('@').pop();
+  return domains.some(function (d) { return domain === d || domain.slice(-d.length - 1) === '.' + d; });
 }
 
 /**
@@ -254,6 +239,105 @@ function cellText_(html) {
 function stripQuoted_(html) {
   var at = html.search(/<blockquote|class="?gmail_quote|id="?(x_)*(divRplyFwdMsg|appendonsend)/i);
   return at < 0 ? html : html.slice(0, at);
+}
+
+// ─────────────────────────────── Reply to the forecast email ───────────────────────────────
+
+/**
+ * Replies to all on the forecast email. Returns the name greeted, or '' if no reply was needed
+ * (you already replied, or the forecast came from a colleague).
+ */
+function replyToForecast_(m) {
+  var me = Session.getEffectiveUser().getEmail().toLowerCase();
+  var alreadyReplied = m.getThread().getMessages().some(function (other) {
+    return other.getDate() > m.getDate() && !other.isDraft() && addresses_(other.getFrom())[0] === me;
+  });
+  if (alreadyReplied) return '';
+
+  // Emails through a Google Group show the group as the sender; the real one is in these headers.
+  var candidates = addresses_([m.getHeader('X-Original-Sender'), m.getReplyTo(), m.getFrom()].join(','));
+  var sender = candidates.filter(function (a) { return domainIn_(a, CONFIG.REPLY_DOMAINS); })[0];
+  if (!sender) {
+    if (domainIn_(addresses_(m.getFrom())[0] || '', ['ninjavan.co']) && !/ via /i.test(m.getFrom())) return '';
+    throw new Error('could not tell who sent it.');
+  }
+
+  var cc = addresses_(m.getTo() + ',' + m.getCc()).filter(function (a, i, all) {
+    return a !== me && a !== sender && all.indexOf(a) === i;
+  });
+  var name = greetingName_(m.getFrom(), m.getBody());
+  var html = '<div>Hi ' + escapeHtml_(name) + ',</div><div>' + escapeHtml_(CONFIG.REPLY_TEXT) + '</div><br>' + signature_();
+  var subject = /^\s*re\s*:/i.test(m.getSubject()) ? m.getSubject() : 'Re: ' + m.getSubject();
+  var id = m.getHeader('Message-ID') || m.getHeader('Message-Id');
+
+  var mime = ['From: ' + me, 'To: ' + sender]
+    .concat(cc.length ? ['Cc: ' + cc.join(', ')] : [])
+    .concat(['Subject: =?UTF-8?B?' + Utilities.base64Encode(subject, Utilities.Charset.UTF_8) + '?='])
+    .concat(id ? ['In-Reply-To: ' + id, 'References: ' + id] : [])
+    .concat(['MIME-Version: 1.0', 'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '',
+      Utilities.base64Encode(html, Utilities.Charset.UTF_8).replace(/(.{76})/g, '$1\r\n')]).join('\r\n');
+  Gmail.Users.Messages.send({ raw: Utilities.base64EncodeWebSafe(mime, Utilities.Charset.UTF_8), threadId: m.getThread().getId() }, 'me');
+  Logger.log('Replied to ' + name);
+  return name;
+}
+
+/** Your default Gmail signature, exactly as set in Gmail. */
+function signature_() {
+  if (typeof Gmail === 'undefined') {
+    throw new Error('the Gmail API service is not added. In the script editor click + next to Services, choose Gmail API, then Add.');
+  }
+  var signature = (Gmail.Users.Settings.SendAs.list('me').sendAs.filter(function (s) { return s.isDefault; })[0] || {}).signature;
+  if (!signature) throw new Error('no signature is set in Gmail (Settings > General > Signature).');
+  return signature;
+}
+
+/** The first name they sign off with (the line after "Regards,") if it is part of their name, else their full name. */
+function greetingName_(from, html) {
+  function plain(t) { return t.replace(/[\u2018\u2019]|&rsquo;|&#821[67];|&#39;/g, "'"); }
+  var full = plain(from.replace(/<[^>]*>\s*$/, '')).replace(/\s+via\s.*$/i, '').replace(/^[\s"']+|[\s"']+$/g, '');
+  var lines = plain(stripQuoted_(html)).replace(/<br[^>]*>|<\/(p|div|td|li)>/gi, '\u0001').split('\u0001')
+    .map(cellText_).filter(Boolean);
+  var at = lines.findIndex(function (l) { return /^((best|kind|warm|thanks and|thanks &amp;) )?regards\s*,?$/i.test(l); });
+  var first = at >= 0 && lines[at + 1] ? lines[at + 1].split(' ')[0].replace(/,$/, '') : '';
+  return first && full.toLowerCase().split(/\s+/).indexOf(first.toLowerCase()) >= 0 ? first : full;
+}
+
+function addresses_(text) { return (String(text).match(/[^\s<>,;:"]+@[^\s<>,;:"]+/g) || []).map(function (a) { return a.toLowerCase(); }); }
+function escapeHtml_(t) { return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+// ─────────────────────────────── Google Chat ───────────────────────────────
+
+function forecastMessage_(month, values, link, repliedTo) {
+  var total = values.reduce(function (sum, v) { return sum + v; }, 0);
+  var peak = Math.max.apply(null, values);
+  return '✅ Maersk Crocs forecast for ' + monthLabel_(month) + ' is filled in.\n' +
+    'Total: ' + comma_(total) + ' parcels (about ' + comma_(Math.round(total / values.length)) + ' a day)\n' +
+    'Busiest day: ' + (values.indexOf(peak) + 1) + ' ' + monthLabel_(month).slice(0, 3) + ', ' + comma_(peak) + ' parcels\n' +
+    (repliedTo ? 'Reply sent to ' + repliedTo + '.\n' : '') +
+    '<' + link + '|Open the sheet>';
+}
+
+function comma_(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+/** Posts to Google Chat. If there is no webhook or the post fails, emails you the message instead. */
+function notifyChat_(text) {
+  var url = PropertiesService.getScriptProperties().getProperty('GCHAT_WEBHOOK_URL');
+  var error = 'the script property GCHAT_WEBHOOK_URL is not set';
+  if (url) {
+    try {
+      var res = UrlFetchApp.fetch(url, {
+        method: 'post', contentType: 'application/json; charset=UTF-8',
+        payload: JSON.stringify({ text: text }), muteHttpExceptions: true
+      });
+      if (res.getResponseCode() === 200) return;
+      error = 'Google Chat returned ' + res.getResponseCode();
+    } catch (e) {
+      error = 'Google Chat could not be reached';
+    }
+  }
+  Logger.log('Sent by email instead of Google Chat: ' + error);
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast filled in',
+    text + '\n\n(Sent by email because ' + error + '.)');
 }
 
 // ─────────────────────────────── Actual orders from Redash ───────────────────────────────
