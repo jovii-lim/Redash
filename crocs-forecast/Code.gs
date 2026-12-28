@@ -2,7 +2,8 @@
  * Maersk Crocs Monthly Forecast – nightly automation
  *
  * Every night, shortly after 12 midnight Singapore time, this script:
- *   1. Looks in Gmail for "Maersk Crocs forecast <MMM yyyy>" emails and puts the daily forecast in that month's tab
+ *   1. In the last two weeks of the month only: looks in Gmail for "Maersk Crocs forecast <MMM yyyy>" emails
+ *      and puts the daily forecast in that month's tab
  *   2. Pulls the Maersk Crocs orders created per day (up to yesterday) from Redash and fills the month tabs
  *   3. Refreshes the Summary tab
  * It emails you only if something needs your attention.
@@ -16,6 +17,11 @@
 var CONFIG = {
   SPREADSHEET_ID: '1fwAkNiuS4sydYeUSD9QMU7i5LuyUVJJtWzc5rIsGMCo',   // Maersk Crocs Monthly Forecast
   START_MONTH: '2027-01',             // first month to track
+
+  // Forecast emails are checked only for the last this-many days of each month
+  FORECAST_CHECK_LAST_DAYS: 14,
+  // true = fill in actual orders every night. false = do that in the last two weeks of the month only, too
+  ORDERS_EVERY_NIGHT: true,
 
   // Forecast emails: subject must contain these words, sender must be from one of these domains
   GMAIL_QUERY: 'subject:(crocs forecast) newer_than:60d',
@@ -49,18 +55,37 @@ function setup() {
   ScriptApp.newTrigger('nightlyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR).nearMinute(CONFIG.RUN_MINUTE)
     .inTimezone(CONFIG.TIME_ZONE).create();
 
-  nightlyRun();
+  runNow();
   Logger.log('Done. Runs every night at about 12:30am. Sheet: https://docs.google.com/spreadsheets/d/' + CONFIG.SPREADSHEET_ID);
 }
 
-/** Run by the nightly schedule. Safe to run by hand at any time. */
+/** Run by the nightly schedule. */
 function nightlyRun() {
+  var inWindow = inForecastWindow_(today_());
+  run_(inWindow, inWindow || CONFIG.ORDERS_EVERY_NIGHT);
+}
+
+/** Run by hand to check emails and refresh orders right away, whatever the date. */
+function runNow() {
+  run_(true, true);
+}
+
+/**
+ * True when yesterday was in the last two weeks of its month. The run just after midnight covers the day before,
+ * so the run on the 1st still picks up an email that came on the last day of the month.
+ */
+function inForecastWindow_(today) {
+  var yesterday = addDays_(today, -1);
+  return Number(yesterday.slice(8)) > daysInMonth_(monthKey_(yesterday)) - CONFIG.FORECAST_CHECK_LAST_DAYS;
+}
+
+function run_(checkEmails, fillOrders) {
   var problems = [];
   var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
 
   // Each step runs even if the other one fails.
-  try { problems = importForecasts_(ss); } catch (e) { problems.push('Reading the forecast email failed: ' + e.message); }
-  try { fillActuals_(ss); } catch (e) { problems.push('Pulling orders from Redash failed: ' + e.message); }
+  if (checkEmails) try { problems = importForecasts_(ss); } catch (e) { problems.push('Reading the forecast email failed: ' + e.message); }
+  if (fillOrders) try { fillActuals_(ss); } catch (e) { problems.push('Pulling orders from Redash failed: ' + e.message); }
 
   if (problems.length) {
     Logger.log(problems.join('\n'));
@@ -107,8 +132,8 @@ function importForecasts_(ss) {
   if (month >= CONFIG.START_MONTH && props.getProperty('NO_FORECAST_ALERT') !== month) {
     var values = monthTab_(ss, month).getRange(FIRST_ROW, 3, daysInMonth_(month), 1).getValues();
     if (values.every(function (r) { return r[0] === ''; })) {
-      problems.push('No forecast email found yet for ' + monthLabel_(month) + '. It will load by itself when it arrives, ' +
-        'as long as the subject contains "Crocs forecast".');
+      problems.push('No forecast email found yet for ' + monthLabel_(month) + '. When it arrives (with "Crocs forecast" in the subject), ' +
+        'open the script and run "runNow" to load it.');
       props.setProperty('NO_FORECAST_ALERT', month);
     }
   }

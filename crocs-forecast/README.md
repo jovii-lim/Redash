@@ -1,7 +1,9 @@
 # Maersk Crocs Monthly Forecast
 
-`Code.gs` is a Google Apps Script. Every night at about 12:30am Singapore time it loads new "Maersk Crocs forecast"
-emails into the Google Sheet, fills in yesterday's orders from Redash (read-only) and refreshes the Summary tab.
+`Code.gs` is a Google Apps Script. Every night at about 12:30am Singapore time it fills in
+yesterday's orders from Redash (read-only) and refreshes the Summary tab. In the last two weeks of each month it also
+loads new "Maersk Crocs forecast" emails. To load a late email straight away, run `runNow`.
+To limit the orders to the last two weeks too, set `ORDERS_EVERY_NIGHT` to `false`.
 
 ## One-time setup
 
