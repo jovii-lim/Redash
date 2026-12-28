@@ -1,0 +1,355 @@
+/**
+ * Maersk Crocs Monthly Forecast – nightly automation
+ *
+ * Every night, shortly after 12 midnight Singapore time, this script:
+ *   1. Looks in Gmail for "Maersk Crocs forecast <MMM yyyy>" emails and puts the daily forecast in that month's tab
+ *   2. Pulls the Maersk Crocs orders created per day (up to yesterday) from Redash and fills the month tabs
+ *   3. Refreshes the Summary tab
+ * It emails you only if something needs your attention.
+ *
+ * Redash is read-only here: the script runs one SELECT and never saves or changes anything.
+ *
+ * One-time setup: add the script property REDASH_API_KEY, then run "setup" once.
+ */
+
+// ─────────────────────────────── Settings ───────────────────────────────
+var CONFIG = {
+  SPREADSHEET_ID: '1fwAkNiuS4sydYeUSD9QMU7i5LuyUVJJtWzc5rIsGMCo',   // Maersk Crocs Monthly Forecast
+  START_MONTH: '2027-01',             // first month to track
+
+  // Forecast emails: subject must contain these words, sender must be from one of these domains
+  GMAIL_QUERY: 'subject:(crocs forecast) newer_than:60d',
+  ALLOWED_SENDER_DOMAINS: ['maersk.com', 'ninjavan.co'],
+
+  REDASH_BASE_URL: 'https://redash-sg.ninjavan.co',
+  REDASH_DATA_SOURCE_ID: 1,           // Core (SG)
+  SHIPPER_ID: 11523390,               // MAERSK CROCS
+
+  TIME_ZONE: 'Asia/Singapore',
+  RUN_HOUR: 0,                        // Google starts within 15 min either side of 00:30
+  RUN_MINUTE: 30
+};
+
+var MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+var FIRST_ROW = 6;                    // row of the 1st of the month in every month tab
+var NUM = '#,##0';
+var PCT = '0.0%;[Red]-0.0%';
+
+// ─────────────────────────────── Entry points ───────────────────────────────
+
+/** Run once: checks the Redash key, sets the nightly schedule, then does a first run. */
+function setup() {
+  var last7 = fetchDailyOrders_(addDays_(today_(), -7), today_());
+  var total = Object.keys(last7).reduce(function (sum, d) { return sum + last7[d].created; }, 0);
+  Logger.log('Redash OK: ' + total + ' Maersk Crocs orders created in the last 7 days.');
+
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'nightlyRun') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('nightlyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR).nearMinute(CONFIG.RUN_MINUTE)
+    .inTimezone(CONFIG.TIME_ZONE).create();
+
+  nightlyRun();
+  Logger.log('Done. Runs every night at about 12:30am. Sheet: https://docs.google.com/spreadsheets/d/' + CONFIG.SPREADSHEET_ID);
+}
+
+/** Run by the nightly schedule. Safe to run by hand at any time. */
+function nightlyRun() {
+  var problems = [];
+  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+
+  // Each step runs even if the other one fails.
+  try { problems = importForecasts_(ss); } catch (e) { problems.push('Reading the forecast email failed: ' + e.message); }
+  try { fillActuals_(ss); } catch (e) { problems.push('Pulling orders from Redash failed: ' + e.message); }
+
+  if (problems.length) {
+    Logger.log(problems.join('\n'));
+    MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast sheet needs attention',
+      problems.join('\n\n') + '\n\nSheet: ' + ss.getUrl());
+  }
+}
+
+// ─────────────────────────────── Forecast emails ───────────────────────────────
+
+/** Applies each new forecast email once, oldest first, so a revised forecast replaces the earlier one. */
+function importForecasts_(ss) {
+  var props = PropertiesService.getScriptProperties();
+  var done = JSON.parse(props.getProperty('PROCESSED_EMAILS') || '[]');
+  var problems = [], messages = [];
+
+  GmailApp.search(CONFIG.GMAIL_QUERY, 0, 50).forEach(function (thread) {
+    thread.getMessages().forEach(function (m) {
+      if (done.indexOf(m.getId()) < 0 && isAllowedSender_(m.getFrom())) messages.push(m);
+    });
+  });
+  messages.sort(function (a, b) { return a.getDate() - b.getDate(); });
+
+  messages.forEach(function (m) {
+    var isReply = /^\s*re\s*:/i.test(m.getSubject());
+    var result = parseForecast_(m.getSubject(), m.getBody(), m.getDate());
+    if (result.values) {
+      if (result.month >= CONFIG.START_MONTH) {
+        writeForecast_(monthTab_(ss, result.month), result.values);
+        Logger.log('Forecast loaded for ' + result.month + ' from "' + m.getSubject() + '"');
+      }
+    } else if (!isReply || result.found) {
+      // A reply with no table is just conversation. Anything else is worth a look.
+      problems.push('Could not read the forecast in the email "' + m.getSubject() + '" (' +
+        Utilities.formatDate(m.getDate(), CONFIG.TIME_ZONE, 'd MMM yyyy') + '): ' + result.error +
+        ' Please type that forecast into the sheet by hand.');
+    }
+    done.push(m.getId());
+    props.setProperty('PROCESSED_EMAILS', JSON.stringify(done.slice(-200)));
+  });
+
+  // Say so once if a month has started without a forecast.
+  var month = monthKey_(today_());
+  if (month >= CONFIG.START_MONTH && props.getProperty('NO_FORECAST_ALERT') !== month) {
+    var values = monthTab_(ss, month).getRange(FIRST_ROW, 3, daysInMonth_(month), 1).getValues();
+    if (values.every(function (r) { return r[0] === ''; })) {
+      problems.push('No forecast email found yet for ' + monthLabel_(month) + '. It will load by itself when it arrives, ' +
+        'as long as the subject contains "Crocs forecast".');
+      props.setProperty('NO_FORECAST_ALERT', month);
+    }
+  }
+  return problems;
+}
+
+function isAllowedSender_(from) {
+  var m = /@([^\s>@]+)>?\s*$/.exec(from);
+  var domain = m ? m[1].toLowerCase() : '';
+  return CONFIG.ALLOWED_SENDER_DOMAINS.some(function (d) { return domain === d || domain.slice(-d.length - 1) === '.' + d; });
+}
+
+/**
+ * Finds the daily forecast table in an email. Works with dates across (as Maersk sends it) or down.
+ * Returns {month: 'yyyy-MM', values: [one per day]} or {error, found: how many days were read}.
+ */
+function parseForecast_(subject, html, sentDate) {
+  if (!/^\s*fwd?\s*:/i.test(subject)) html = stripQuoted_(html);
+  var byMonth = {};
+  function add(date, text) {
+    if (!/^\d[\d,]*(\.\d+)?$/.test(text)) return;
+    (byMonth[date.month] = byMonth[date.month] || {})[date.day] = Math.round(Number(text.replace(/,/g, '')));
+  }
+
+  (html.match(/<table[\s\S]*?<\/table>/gi) || []).forEach(function (table) {
+    var rows = (table.match(/<tr[\s\S]*?<\/tr>/gi) || []).map(function (tr) {
+      return (tr.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map(cellText_);
+    });
+    rows.forEach(function (row, r) {
+      var dates = row.map(parseDayMonth_);
+      var count = dates.filter(Boolean).length;
+      if (count > 1 && rows[r + 1]) {
+        dates.forEach(function (d, c) { if (d) add(d, rows[r + 1][c] || ''); });
+      } else if (count === 1) {
+        var at = dates.findIndex(Boolean);
+        var value = row.slice(at + 1).filter(function (t) { return /^\d[\d,]*(\.\d+)?$/.test(t); })[0];
+        if (value) add(dates[at], value);
+      }
+    });
+  });
+
+  var best = Object.keys(byMonth).sort(function (a, b) {
+    return Object.keys(byMonth[b]).length - Object.keys(byMonth[a]).length;
+  })[0];
+  if (!best) return { error: 'no table with dates and numbers was found (it may be a picture or an attachment).', found: 0 };
+
+  var month = yearFor_(Number(best), subject, sentDate) + '-' + pad_(Number(best));
+  var values = [];
+  for (var d = 1; d <= daysInMonth_(month); d++) {
+    if (byMonth[best][d] === undefined) {
+      return { error: 'the ' + d + ' ' + monthLabel_(month) + ' figure is missing.', found: Object.keys(byMonth[best]).length };
+    }
+    values.push(byMonth[best][d]);
+  }
+  return { month: month, values: values };
+}
+
+/** Year from the subject ("Jan 2027"); without one, the year that puts the month closest to the email date. */
+function yearFor_(monthNo, subject, sentDate) {
+  var m = /\b(20\d\d)\b/.exec(subject);
+  if (m) return Number(m[1]);
+  var sent = Utilities.formatDate(sentDate, CONFIG.TIME_ZONE, 'yyyy-MM').split('-').map(Number);
+  var gap = monthNo - sent[1];
+  return sent[0] + (gap < -6 ? 1 : gap > 6 ? -1 : 0);
+}
+
+/** "1-Jan", "01 Jan 2027", "1 January" -> {day, month} */
+function parseDayMonth_(text) {
+  var m = /^(\d{1,2})[\s\-\/]*([a-z]{3,9})\.?([\s\-\/,]*\d{2,4})?$/i.exec(text);
+  var month = m ? MONTHS.indexOf(m[2].slice(0, 3).toLowerCase()) + 1 : 0;
+  return month ? { day: Number(m[1]), month: month } : null;
+}
+
+function cellText_(html) {
+  return html.replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;|\u00a0/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/** Drops the older email quoted under a reply, so an old table can't overwrite a newer one. */
+function stripQuoted_(html) {
+  var at = html.search(/<blockquote|class="?gmail_quote|id="?(x_)*(divRplyFwdMsg|appendonsend)/i);
+  return at < 0 ? html : html.slice(0, at);
+}
+
+// ─────────────────────────────── Actual orders from Redash ───────────────────────────────
+
+/** Refreshes every tracked day up to yesterday, because completed numbers keep rising after the month ends. */
+function fillActuals_(ss) {
+  var today = today_(), start = CONFIG.START_MONTH + '-01';
+  var orders = today > start ? fetchDailyOrders_(start, today) : {};
+  if (today > start) {
+    if (!Object.keys(orders).length) throw new Error('Redash returned no Maersk Crocs orders, so nothing was updated.');
+    monthTab_(ss, monthKey_(today));
+  }
+
+  var completed = {};
+  trackedMonths_(ss).forEach(function (month) {
+    var rows = [], done = 0;
+    for (var d = 1; d <= daysInMonth_(month); d++) {
+      var date = month + '-' + pad_(d);
+      if (date >= today) break;
+      var o = orders[date] || { created: 0, completed: 0 };
+      rows.push([o.created]);
+      done += o.completed;
+    }
+    if (rows.length) {
+      monthTab_(ss, month).getRange(FIRST_ROW, 4, rows.length, 1).setValues(rows);
+      completed[month] = done;
+    }
+  });
+  writeSummary_(ss, completed);
+}
+
+/** Orders by Singapore creation date, from startDate up to but not including endDate. */
+function fetchDailyOrders_(startDate, endDate) {
+  var sql =
+    'select date(created_at + interval 8 hour) as created_date,\n' +
+    '       count(*) as orders_created,\n' +
+    "       sum(granular_status in ('Completed', 'Returned to Sender')) as delivery_completed\n" +
+    'from orders\n' +
+    'where global_shipper_id = ' + CONFIG.SHIPPER_ID + '\n' +
+    "  and created_at >= timestamp('" + startDate + "') - interval 8 hour\n" +
+    "  and created_at <  timestamp('" + endDate + "') - interval 8 hour\n" +
+    'group by 1 order by 1';
+  var out = {};
+  redashQuery_(sql).forEach(function (r) {
+    out[String(r.created_date).slice(0, 10)] = { created: Number(r.orders_created), completed: Number(r.delivery_completed) };
+  });
+  return out;
+}
+
+function redashFetch_(method, path, body) {
+  var key = PropertiesService.getScriptProperties().getProperty('REDASH_API_KEY');
+  if (!key) throw new Error('Script property REDASH_API_KEY is not set (Project Settings > Script Properties).');
+  var opts = { method: method, headers: { Authorization: 'Key ' + key }, muteHttpExceptions: true };
+  if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
+  var res = UrlFetchApp.fetch(CONFIG.REDASH_BASE_URL + path, opts);
+  if (res.getResponseCode() !== 200) {
+    throw new Error('Redash returned ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 200));
+  }
+  return JSON.parse(res.getContentText());
+}
+
+/** Runs a one-off query (nothing is saved in Redash) and waits up to about 5 minutes for the rows. */
+function redashQuery_(sql) {
+  var res = redashFetch_('post', '/api/query_results', {
+    data_source_id: CONFIG.REDASH_DATA_SOURCE_ID, query: sql, max_age: 0, parameters: {}
+  });
+  for (var i = 0; !res.query_result && i < 100; i++) {
+    var job = res.job;
+    if (job.status === 3) return redashFetch_('get', '/api/query_results/' + job.query_result_id).query_result.data.rows;
+    if (job.status > 3) throw new Error('Redash query failed: ' + job.error);
+    Utilities.sleep(3000);
+    res = redashFetch_('get', '/api/jobs/' + job.id);
+  }
+  if (!res.query_result) throw new Error('Redash took longer than 5 minutes.');
+  return res.query_result.data.rows;
+}
+
+// ─────────────────────────────── Sheet ───────────────────────────────
+
+/** Returns the tab for a month ('2027-01' -> tab "2027_01"), building it if it isn't there yet. */
+function monthTab_(ss, month) {
+  var name = month.replace('-', '_');
+  var sh = ss.getSheetByName(name);
+  if (sh) return sh;
+
+  sh = ss.insertSheet(name, ss.getNumSheets());
+  var days = daysInMonth_(month), last = FIRST_ROW + days - 1, total = last + 1;
+  var ym = month.split('-').map(Number);
+
+  sh.getRange('A1').setValue('Maersk Crocs Monthly Forecast').setFontWeight('bold').setFontSize(11);
+  sh.getRange('B3').setNumberFormat('@');
+  sh.getRange('A3:B3').setValues([['Month', monthLabel_(month)]]).setFontWeight('bold');
+  sh.getRange('A5:E5').setValues([['Date', 'Day', 'Forecast', 'Actual Order Created', 'Difference %']])
+    .setFontWeight('bold').setBackground('#d9e1f2').setHorizontalAlignment('center').setVerticalAlignment('middle').setWrap(true);
+
+  var labels = [], formulas = [];
+  for (var d = 1; d <= days; d++) {
+    var r = FIRST_ROW + d - 1;
+    labels.push([new Date(ym[0], ym[1] - 1, d), ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(ym[0], ym[1] - 1, d).getDay()]]);
+    formulas.push(['=IF(OR(C' + r + '="",D' + r + '="",C' + r + '=0),"",(D' + r + '-C' + r + ')/C' + r + ')']);
+  }
+  sh.getRange(FIRST_ROW, 1, days, 2).setValues(labels).setHorizontalAlignment('center');
+  sh.getRange(FIRST_ROW, 1, days, 1).setNumberFormat('d-mmm');
+  sh.getRange(FIRST_ROW, 5, days, 1).setFormulas(formulas);
+
+  // Total row: Difference % compares only the days that already have actual orders.
+  var c = 'C' + FIRST_ROW + ':C' + last, a = 'D' + FIRST_ROW + ':D' + last;
+  var toDate = 'SUMIF(' + a + ',">=0",' + c + ')';
+  sh.getRange(total, 1).setValue('Grand Total');
+  sh.getRange(total, 3, 1, 3).setFormulas([[
+    '=IF(COUNT(' + c + ')=0,"",SUM(' + c + '))',
+    '=IF(COUNT(' + a + ')=0,"",SUM(' + a + '))',
+    '=IF(' + toDate + '=0,"",(SUM(' + a + ')-' + toDate + ')/' + toDate + ')'
+  ]]);
+  sh.getRange(total, 1, 1, 5).setFontWeight('bold').setBackground('#ffff00');
+
+  sh.getRange(FIRST_ROW, 3, days + 1, 2).setNumberFormat(NUM).setHorizontalAlignment('right');
+  sh.getRange(FIRST_ROW, 5, days + 1, 1).setNumberFormat(PCT).setHorizontalAlignment('right');
+  sh.getRange(5, 1, days + 2, 5).setBorder(true, true, true, true, true, true);
+  [90, 70, 90, 110, 100].forEach(function (w, i) { sh.setColumnWidth(i + 1, w); });
+  sh.setFrozenRows(5);
+  return sh;
+}
+
+function writeForecast_(sh, values) {
+  sh.getRange(FIRST_ROW, 3, values.length, 1).setValues(values.map(function (v) { return [v]; }));
+}
+
+/** Months that have a tab, oldest first. */
+function trackedMonths_(ss) {
+  return ss.getSheets().map(function (s) { return s.getName(); })
+    .filter(function (n) { return /^\d{4}_\d{2}$/.test(n); })
+    .map(function (n) { return n.replace('_', '-'); })
+    .filter(function (m) { return m >= CONFIG.START_MONTH; }).sort();
+}
+
+function writeSummary_(ss, completed) {
+  var months = trackedMonths_(ss);
+  if (!months.length) return;
+  var sh = ss.getSheetByName('Summary') || ss.insertSheet('Summary', 0);
+  sh.getRange('A1').setValue('Summary').setFontWeight('bold');
+  sh.getRange('A3:D3').setValues([['Month', 'Forecast', 'Orders Created', 'Delivery Completed']])
+    .setFontWeight('bold').setBackground('#efefef');
+  sh.getRange(4, 1, months.length, 1).setNumberFormat('@');
+  sh.getRange(4, 2, months.length, 3).setNumberFormat(NUM);
+  sh.getRange(4, 1, months.length, 4).setValues(months.map(function (month) {
+    var tab = "'" + month.replace('-', '_') + "'!", total = FIRST_ROW + daysInMonth_(month);
+    return [monthLabel_(month), '=' + tab + 'C' + total, '=' + tab + 'D' + total,
+      completed[month] === undefined ? '' : completed[month]];
+  }));
+}
+
+// ─────────────────────────────── Dates (all as 'yyyy-MM-dd' / 'yyyy-MM' text) ───────────────────────────────
+
+function today_() { return Utilities.formatDate(new Date(), CONFIG.TIME_ZONE, 'yyyy-MM-dd'); }
+function monthKey_(date) { return date.slice(0, 7); }
+function pad_(n) { return ('0' + n).slice(-2); }
+function daysInMonth_(month) { var p = month.split('-').map(Number); return new Date(Date.UTC(p[0], p[1], 0)).getUTCDate(); }
+function addDays_(date, n) { return new Date(Date.parse(date + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10); }
+function monthLabel_(month) {
+  var p = month.split('-'), m = MONTHS[Number(p[1]) - 1];
+  return m.charAt(0).toUpperCase() + m.slice(1) + ' ' + p[0];
+}
