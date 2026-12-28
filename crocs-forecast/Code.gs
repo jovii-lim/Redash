@@ -6,11 +6,11 @@
  *      and puts the daily forecast in that month's tab
  *   2. Pulls the Maersk Crocs orders created per day (up to yesterday) from Redash and fills the month tabs
  *   3. Refreshes the Summary tab
- * It emails you only if something needs your attention.
+ * It posts in Google Chat when a month's forecast is filled in, and emails you if something needs your attention.
  *
  * Redash is read-only here: the script runs one SELECT and never saves or changes anything.
  *
- * One-time setup: add the script property REDASH_API_KEY, then run "setup" once.
+ * One-time setup: add the script properties REDASH_API_KEY and GCHAT_WEBHOOK_URL, then run "setup" once.
  */
 
 // ─────────────────────────────── Settings ───────────────────────────────
@@ -100,7 +100,7 @@ function run_(checkEmails, fillOrders) {
 function importForecasts_(ss) {
   var props = PropertiesService.getScriptProperties();
   var done = JSON.parse(props.getProperty('PROCESSED_EMAILS') || '[]');
-  var problems = [], messages = [];
+  var problems = [], messages = [], filled = {};
 
   GmailApp.search(CONFIG.GMAIL_QUERY, 0, 50).forEach(function (thread) {
     thread.getMessages().forEach(function (m) {
@@ -114,7 +114,9 @@ function importForecasts_(ss) {
     var result = parseForecast_(m.getSubject(), m.getBody(), m.getDate());
     if (result.values) {
       if (result.month >= CONFIG.START_MONTH) {
-        writeForecast_(monthTab_(ss, result.month), result.values);
+        var tab = monthTab_(ss, result.month);
+        filled[result.month] = { values: result.values, tab: tab };
+        writeForecast_(tab, result.values);
         Logger.log('Forecast loaded for ' + result.month + ' from "' + m.getSubject() + '"');
       }
     } else if (!isReply || result.found) {
@@ -125,6 +127,11 @@ function importForecasts_(ss) {
     }
     done.push(m.getId());
     props.setProperty('PROCESSED_EMAILS', JSON.stringify(done.slice(-200)));
+  });
+
+  // One chat message per month filled in this run, with the final figures.
+  Object.keys(filled).sort().forEach(function (month) {
+    notifyChat_(forecastMessage_(month, filled[month].values, ss.getUrl() + '#gid=' + filled[month].tab.getSheetId()));
   });
 
   // Say so once if a month has started without a forecast.
@@ -138,6 +145,38 @@ function importForecasts_(ss) {
     }
   }
   return problems;
+}
+
+function forecastMessage_(month, values, link) {
+  var total = values.reduce(function (sum, v) { return sum + v; }, 0);
+  var peak = Math.max.apply(null, values);
+  return '✅ Maersk Crocs forecast for ' + monthLabel_(month) + ' is filled in.\n' +
+    'Total: ' + comma_(total) + ' parcels (about ' + comma_(Math.round(total / values.length)) + ' a day)\n' +
+    'Busiest day: ' + (values.indexOf(peak) + 1) + ' ' + monthLabel_(month).slice(0, 3) + ', ' + comma_(peak) + ' parcels\n' +
+    '<' + link + '|Open the sheet>';
+}
+
+function comma_(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+/** Posts to Google Chat. If there is no webhook or the post fails, emails you the message instead. */
+function notifyChat_(text) {
+  var url = PropertiesService.getScriptProperties().getProperty('GCHAT_WEBHOOK_URL');
+  var error = 'the script property GCHAT_WEBHOOK_URL is not set';
+  if (url) {
+    try {
+      var res = UrlFetchApp.fetch(url, {
+        method: 'post', contentType: 'application/json; charset=UTF-8',
+        payload: JSON.stringify({ text: text }), muteHttpExceptions: true
+      });
+      if (res.getResponseCode() === 200) return;
+      error = 'Google Chat returned ' + res.getResponseCode();
+    } catch (e) {
+      error = 'Google Chat could not be reached';
+    }
+  }
+  Logger.log('Sent by email instead of Google Chat: ' + error);
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast filled in',
+    text + '\n\n(Sent by email because ' + error + '.)');
 }
 
 function isAllowedSender_(from) {

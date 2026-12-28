@@ -9,7 +9,9 @@ To limit the orders to the last two weeks too, set `ORDERS_EVERY_NIGHT` to `fals
 
 1. Open https://script.new, name the project, and replace everything in `Code.gs` with this file's contents.
 2. Project Settings (gear icon): set the time zone to Singapore, then under Script Properties add
-   `REDASH_API_KEY` with your Redash API key (Redash > your profile).
+   `REDASH_API_KEY` with your Redash API key (Redash > your profile), and
+   `GCHAT_WEBHOOK_URL` with the webhook link of the Google Chat space to post in when a forecast is filled in.
+   Without the webhook, that message comes by email.
 3. Back in the editor, choose `setup` in the function list, click Run and approve the access request.
 
 Keep the script as its own project instead of attaching it to the sheet: anyone who can edit the sheet
