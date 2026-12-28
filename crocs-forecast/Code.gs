@@ -1,13 +1,16 @@
 /**
- * Maersk Crocs Monthly Forecast – nightly automation
+ * Maersk Crocs Monthly Forecast
  *
- * Every night, shortly after 12 midnight Singapore time, this script:
- *   1. In the last two weeks of the month only: looks in Gmail for "Maersk Crocs forecast <MMM yyyy>" emails
- *      and puts the daily forecast in that month's tab
- *   2. Pulls the Maersk Crocs orders created per day (up to yesterday) from Redash and fills the month tabs
- *   3. Refreshes the Summary tab
- * When a month's forecast is filled in, it replies to the email ("Noted with thanks") and posts in Google Chat. It also emails you if something needs your attention.
+ * Two separate schedules, Singapore time:
  *
+ *   checkForecastEmail – every hour from 9am to 7pm, in the last two weeks of the month (and on the 1st)
+ *     Looks in Gmail for "Maersk Crocs forecast <MMM yyyy>" emails, puts the daily forecast in that month's tab,
+ *     replies to the email ("Noted with thanks") and posts in Google Chat.
+ *
+ *   nightlyRun – every night at about 12:30am
+ *     Fills in orders created per day (up to yesterday) and delivery completed from Redash.
+ *
+ * Either one emails you if something needs your attention.
  * Redash is read-only here: the script runs one SELECT and never saves or changes anything.
  *
  * One-time setup: add the script properties REDASH_API_KEY and GCHAT_WEBHOOK_URL, add the
@@ -19,10 +22,11 @@ var CONFIG = {
   SPREADSHEET_ID: '1fwAkNiuS4sydYeUSD9QMU7i5LuyUVJJtWzc5rIsGMCo',   // Maersk Crocs Monthly Forecast
   START_MONTH: '2027-01',             // first month to track
 
-  // Forecast emails are checked only for the last this-many days of each month
+  // Forecast emails are checked, and replied to, only in the last this-many days of each month (and on the 1st,
+  // for an email that came late on the last day), from FORECAST_FROM_HOUR up to FORECAST_TO_HOUR (24-hour clock)
   FORECAST_CHECK_LAST_DAYS: 14,
-  // true = fill in actual orders every night. false = do that in the last two weeks of the month only, too
-  ORDERS_EVERY_NIGHT: true,
+  FORECAST_FROM_HOUR: 9,
+  FORECAST_TO_HOUR: 19,
 
   // Forecast emails: subject must contain these words, sender must be from one of these domains
   GMAIL_QUERY: 'subject:(crocs forecast) newer_than:60d',
@@ -38,7 +42,7 @@ var CONFIG = {
   SHIPPER_ID: 11523390,               // MAERSK CROCS
 
   TIME_ZONE: 'Asia/Singapore',
-  RUN_HOUR: 0,                        // Google starts within 15 min either side of 00:30
+  RUN_HOUR: 0,                        // nightly orders run: Google starts within 15 min either side of 00:30
   RUN_MINUTE: 30
 };
 
@@ -49,7 +53,7 @@ var PCT = '0.0%;[Red]-0.0%';
 
 // ─────────────────────────────── Entry points ───────────────────────────────
 
-/** Run once: checks the Redash key, sets the nightly schedule, then does a first run. */
+/** Run once: checks the connections, sets both schedules, then does a first run. Run again after changing the schedule. */
 function setup() {
   if (CONFIG.REPLY_TO_FORECAST) signature_();   // stops here with instructions if the Gmail API service is missing
   var last7 = fetchDailyOrders_(addDays_(today_(), -7), today_());
@@ -57,48 +61,62 @@ function setup() {
   Logger.log('Redash OK: ' + total + ' Maersk Crocs orders created in the last 7 days.');
 
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === 'nightlyRun') ScriptApp.deleteTrigger(t);
+    if (['nightlyRun', 'checkForecastEmail'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
   });
   ScriptApp.newTrigger('nightlyRun').timeBased().everyDays(1).atHour(CONFIG.RUN_HOUR).nearMinute(CONFIG.RUN_MINUTE)
     .inTimezone(CONFIG.TIME_ZONE).create();
+  ScriptApp.newTrigger('checkForecastEmail').timeBased().everyHours(1).create();
 
   runNow();
-  Logger.log('Done. Runs every night at about 12:30am. Sheet: https://docs.google.com/spreadsheets/d/' + CONFIG.SPREADSHEET_ID);
+  Logger.log('Done. Both schedules are set. Sheet: https://docs.google.com/spreadsheets/d/' + CONFIG.SPREADSHEET_ID);
 }
 
-/** Run by the nightly schedule. */
+/** Schedule 1, hourly: forecast emails. Does nothing outside the allowed days and hours. */
+function checkForecastEmail() {
+  if (inForecastDays_(today_()) && inForecastHours_()) forecastStep_();
+}
+
+/** Schedule 2, nightly: orders created and delivery completed from Redash. */
 function nightlyRun() {
-  var inWindow = inForecastWindow_(today_());
-  run_(inWindow, inWindow || CONFIG.ORDERS_EVERY_NIGHT);
+  withAlerts_('Pulling orders from Redash', function (ss) { fillActuals_(ss); return []; });
 }
 
-/** Run by hand to check emails and refresh orders right away, whatever the date. */
+/** Run by hand to do both right away, on any date. Emails are still only checked and replied to from 9am to 7pm. */
 function runNow() {
-  run_(true, true);
+  nightlyRun();
+  if (inForecastHours_()) forecastStep_();
+  else Logger.log('Forecast emails not checked: it is outside ' + CONFIG.FORECAST_FROM_HOUR + ':00-' + CONFIG.FORECAST_TO_HOUR + ':00.');
 }
 
-/**
- * True when yesterday was in the last two weeks of its month. The run just after midnight covers the day before,
- * so the run on the 1st still picks up an email that came on the last day of the month.
- */
-function inForecastWindow_(today) {
-  var yesterday = addDays_(today, -1);
-  return Number(yesterday.slice(8)) > daysInMonth_(monthKey_(yesterday)) - CONFIG.FORECAST_CHECK_LAST_DAYS;
-}
-
-function run_(checkEmails, fillOrders) {
-  var problems = [];
-  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-
-  // Each step runs even if the other one fails.
-  if (checkEmails) try { problems = importForecasts_(ss); } catch (e) { problems.push('Reading the forecast email failed: ' + e.message); }
-  if (fillOrders) try { fillActuals_(ss); } catch (e) { problems.push('Pulling orders from Redash failed: ' + e.message); }
-
-  if (problems.length) {
-    Logger.log(problems.join('\n'));
-    MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast sheet needs attention',
-      problems.join('\n\n') + '\n\nSheet: ' + ss.getUrl());
+function forecastStep_() {
+  // Never let two runs overlap, so the same email can't be replied to twice.
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    withAlerts_('Reading the forecast email', importForecasts_);
+  } finally {
+    lock.releaseLock();
   }
+}
+
+/** Runs one step and emails you about anything it could not do. */
+function withAlerts_(what, step) {
+  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID), problems;
+  try { problems = step(ss); } catch (e) { problems = [what + ' failed: ' + e.message]; }
+  if (!problems.length) return;
+  Logger.log(problems.join('\n'));
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Maersk Crocs forecast sheet needs attention',
+    problems.join('\n\n') + '\n\nSheet: ' + ss.getUrl());
+}
+
+function inForecastDays_(today) {
+  var day = Number(today.slice(8));
+  return day === 1 || day > daysInMonth_(monthKey_(today)) - CONFIG.FORECAST_CHECK_LAST_DAYS;
+}
+
+function inForecastHours_() {
+  var hour = Number(Utilities.formatDate(new Date(), CONFIG.TIME_ZONE, 'H'));
+  return hour >= CONFIG.FORECAST_FROM_HOUR && hour < CONFIG.FORECAST_TO_HOUR;
 }
 
 // ─────────────────────────────── Forecast emails ───────────────────────────────
@@ -136,6 +154,8 @@ function importForecasts_(ss) {
     props.setProperty('PROCESSED_EMAILS', JSON.stringify(done.slice(-200)));
   });
 
+  if (Object.keys(filled).length) writeSummary_(ss);
+
   // One reply and one chat message per month filled in this run, for the latest forecast.
   Object.keys(filled).sort().forEach(function (month) {
     var f = filled[month], repliedTo = '';
@@ -153,8 +173,8 @@ function importForecasts_(ss) {
   if (month >= CONFIG.START_MONTH && props.getProperty('NO_FORECAST_ALERT') !== month) {
     var values = monthTab_(ss, month).getRange(FIRST_ROW, 3, daysInMonth_(month), 1).getValues();
     if (values.every(function (r) { return r[0] === ''; })) {
-      problems.push('No forecast email found yet for ' + monthLabel_(month) + '. When it arrives (with "Crocs forecast" in the subject), ' +
-        'open the script and run "runNow" to load it.');
+      problems.push('No forecast email found yet for ' + monthLabel_(month) + '. If it arrives by 7pm today it will load by itself. ' +
+        'After that, open the script and run "runNow" between 9am and 7pm to load it.');
       props.setProperty('NO_FORECAST_ALERT', month);
     }
   }
@@ -474,6 +494,7 @@ function trackedMonths_(ss) {
     .filter(function (m) { return m >= CONFIG.START_MONTH; }).sort();
 }
 
+/** Refreshes the Summary tab. Without "completed" (forecast run), the Delivery Completed column is left as it is. */
 function writeSummary_(ss, completed) {
   var months = trackedMonths_(ss);
   if (!months.length) return;
@@ -483,11 +504,15 @@ function writeSummary_(ss, completed) {
     .setFontWeight('bold').setBackground('#efefef');
   sh.getRange(4, 1, months.length, 1).setNumberFormat('@');
   sh.getRange(4, 2, months.length, 3).setNumberFormat(NUM);
-  sh.getRange(4, 1, months.length, 4).setValues(months.map(function (month) {
+  sh.getRange(4, 1, months.length, 3).setValues(months.map(function (month) {
     var tab = "'" + month.replace('-', '_') + "'!", total = FIRST_ROW + daysInMonth_(month);
-    return [monthLabel_(month), '=' + tab + 'C' + total, '=' + tab + 'D' + total,
-      completed[month] === undefined ? '' : completed[month]];
+    return [monthLabel_(month), '=' + tab + 'C' + total, '=' + tab + 'D' + total];
   }));
+  if (completed) {
+    sh.getRange(4, 4, months.length, 1).setValues(months.map(function (month) {
+      return [completed[month] === undefined ? '' : completed[month]];
+    }));
+  }
 }
 
 // ─────────────────────────────── Dates (all as 'yyyy-MM-dd' / 'yyyy-MM' text) ───────────────────────────────

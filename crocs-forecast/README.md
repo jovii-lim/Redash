@@ -1,11 +1,14 @@
 # Maersk Crocs Monthly Forecast
 
-`Code.gs` is a Google Apps Script. Every night at about 12:30am Singapore time it fills in
-yesterday's orders from Redash (read-only) and refreshes the Summary tab. In the last two weeks of each month it also
-loads new "Maersk Crocs forecast" emails. To load a late email straight away, run `runNow`.
-When a forecast is filled in, it replies to all on that email ("Hi <name>, Noted with thanks." plus your Gmail signature),
-unless you already replied. Set `REPLY_TO_FORECAST` to `false` to stop the replies.
-To limit the orders to the last two weeks too, set `ORDERS_EVERY_NIGHT` to `false`.
+`Code.gs` is a Google Apps Script with two separate schedules (Singapore time):
+
+| Function | When | What it does |
+| --- | --- | --- |
+| `checkForecastEmail` | Hourly, 9am to 7pm, last two weeks of the month and the 1st | Loads new "Maersk Crocs forecast" emails into the sheet, replies to all ("Hi <name>, Noted with thanks." plus your Gmail signature, unless you already replied) and posts in Google Chat |
+| `nightlyRun` | Every night at about 12:30am | Fills in orders created and delivery completed from Redash (read-only) |
+
+To do both by hand, run `runNow`. Emails are still only checked and replied to from 9am to 7pm.
+Set `REPLY_TO_FORECAST` to `false` to stop the replies. After changing the schedule, run `setup` again.
 
 ## One-time setup
 
